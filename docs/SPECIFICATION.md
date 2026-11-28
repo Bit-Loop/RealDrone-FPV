@@ -1,159 +1,141 @@
 # Master Technical Specification: `libfpv-hetero` (Zen 5 + Blackwell HIL/CFD Integration)
 
 **Project Repository:** `RealDrone-FPV` (`libfpv-hetero` Core Runtime)  
-**Target Host Engines:** *Cyberpunk 2077* (REDengine 4 / DX12) & *Red Dead Redemption 2* (RAGE / Vulkan & DX12)  
-**Target Reference CPU:** AMD Ryzen 9 9950X (`Granite Ridge` Zen 5, 16C/32T across Dual CCDs @ up to 5.7–5.8 GHz, 16 MB L2 + 64 MB L3 [2×32 MB], Native 512-bit AVX-512)  
-**Target System Memory:** 96 GB Dual-Channel DDR5 (`2×48 GB`, `4.0 GB` `VirtualLock` / HugePage Arena Reserved for Zero-Pagefault World Caching & Blackbox Ring)  
-**Target Reference GPU:** NVIDIA GeForce RTX 5070 (`GB205` Blackwell, `sm_120`, 48 SMs / 6,144 CUDA Cores, 48 MB L2 Cache, 12 GB GDDR7 @ 672 GB/s, PCIe 5.0 x16)  
-**Hard VRAM Allocation Cap:** `1,024 MB` (1.0 GB Static Cap; Active Heterogeneous Allocation = **`648 MB`**, leaving `376 MB` safety headroom)  
-**Core Upstream Base:** [`hammerill/libfpv`](https://github.com/hammerill/libfpv) (Betaflight 2025.12 `SimITL` + C ABI + MAX7456 OSD + 5.8 GHz Link Shader)
+**Target Host Engines:** *Cyberpunk 2077* (REDengine 4 / DX12, PhysX 3.4.2) & *Red Dead Redemption 2* (RAGE / Vulkan & DX12)  
+**Target Reference CPU:** AMD Ryzen 9 9950X (`Granite Ridge` Zen 5, 16C/32T across Dual CCDs @ up to 5.80 GHz, 16 MiB L2 + 64 MiB L3 [2×32 MiB], Native 512-bit AVX-512; `AVX2` fallback supported)  
+**Target System Memory:** 96 GB Dual-Channel DDR5 (`2×48 GB`; **`8.0 GiB` Primary Non-Pageable Large-Page Arena** on `>=64 GiB` hosts, scaling down automatically via 3-tier allocator on 16–32 GB hosts)  
+**Target Reference GPU:** NVIDIA GeForce RTX 5070 (`GB205` Blackwell, `sm_120`, 48 SMs / 6,144 CUDA Cores, 48 MiB L2 Cache [`30.00 MiB` max persisting], 12 GB GDDR7 @ 672 GB/s, PCIe 5.0 x16)  
+**Static GPU Allocation:** **`172 MiB`** (`Balanced128` default, `81.8 GB/s` GDDR7) or **`710 MiB`** (`HighDomain256`, `161.5 GB/s` GDDR7) — unconstrained by artificial 1 GB caps, sized strictly by GDDR7 bus headroom and L2 residency  
+**Core Upstream Base:** [`hammerill/libfpv`](https://github.com/hammerill/libfpv) (`-DLIBFPV_SPLIT_PROCESS=ON`, Betaflight 2025.12 `SimITL` + C ABI + MAX7456/HD OSD + WebSocket `5761`)
+
+> [!NOTE]
+> For full closed-form equations, C++20/C11/CUDA 13.4/HLSL implementations, and primary-source header/silicon verification, see [**`ARCHITECTURE_AND_MATH.md`**](ARCHITECTURE_AND_MATH.md) and [**`ABI_AUDIT_LOG.md`**](ABI_AUDIT_LOG.md).
 
 ---
 
 ## 1. System Vision & Asymmetric Hardware Partitioning
 
-1. **Dual-CCD Asymmetric Silicon Isolation (9950X Superpower):**
-   - **CCD0 (Physical Cores 0–7 | 32 MB L3):** Reserved 100% for the Host Game (*Cyberpunk 2077* / *RDR2* render, script, audio, and asset streaming threads) + lightweight lock-free `RED4ext` / `ScriptHookRDR2` pose reader. Zero cache pollution from drone physics.
-   - **CCD1 (Physical Cores 8–15 | Isolated 32 MB L3):** Pinned exclusively to `libfpv-hetero` via OS topology-aware CPU sets (`SetThreadSelectedCpuSets` on Win32 / `sched_setaffinity` via L3 cache topology on Linux; `SMT Siblings Masked Off` on realtime cores to guarantee dedicated L1/L2/AVX-512 execution units per thread).
-2. **Native Zen 5 512-bit AVX-512 Vectorization:** Unlike older CPUs that double-pump 256-bit units or downclock heavily, Zen 5 executes full 512-bit `AVX-512F/DQ/BW/VL + FMA3` in a single cycle. One `zmm` register holds **16 `float`s or 8 `double`s**—allowing all **16 radial stations of a 2-blade whoop prop (or 16 stations across 4 rotors)** to evaluate trigonometric inflow, UIUC airfoil polars, Prandtl tip-loss, and viscoelastic blade flex in **one SIMD pass (`< 1.8 µs`)**, unlocking a **64 kHz (`15.625 µs`)** master mechanical/electrical integration rate.
-3. **96 GB DDR5 `VirtualLock` World & Telemetry Cache (`4.0 GB` RAM Arena):** Offload massive spatial geometry caching from the RTX 5070's 12 GB VRAM into locked, non-pageable DDR5 RAM (`VirtualAlloc` + `VirtualLock` on Win32 / `mmap(MAP_HUGETLB)` + `mlock` on Linux):
-   - Stream and retain **entire $1\text{ km} \times 1\text{ km}$ Night City / Saint Denis collision districts (`JoltPhysics` BVH + pre-built `NanoVDB` tiles)** in system RAM so flying back through an alley never re-queries the game engine.
-   - Hold **30 minutes of uncompressed `64 kHz` raw physics + `8 kHz` Blackbox `.bbl` telemetry** in a RAM ring buffer with zero SSD write stutters during flight.
-4. **RTX 5070 Blackwell (`sm_120`) Pure-Field Acceleration:** With CCD1 handling `64 kHz` rigid-body, BEMT, powertrain, Jolt CCD, and background `NanoVDB` tile building in RAM, the RTX 5070 focuses strictly on what GPUs dominate: **Nested $64^3 + 256^3$ Lattice Boltzmann 3D Fluid Wakes** and **Volumetric 5.8 GHz Multipath RF Ray-Marching**, dropping VRAM consumption to **`648 MB`**.
-5. **Firmware-in-the-Loop & Multi-Rate Realism:** Real Betaflight 2025.12 (`SimITL`) and optional `BossHobby/QUICKSILVER` SITL running against true $9.80665\text{ m/s}^2$ gravity, discrete `125 Hz – 1,000 Hz` ExpressLRS/CRSF control gating, and physicalized 3D "Props in View" with DLSS 4 Multi-Frame Generation immunity.
+1. **Dual-CCD Asymmetric Silicon Isolation (`-DLIBFPV_SPLIT_PROCESS=ON`):**
+   - **CCD0 (Physical Cores 0–7 | `32 MiB` L3, `LLC=0`):** Reserved 100% for the Host Game (*Cyberpunk 2077* / *RDR2* render, script, audio, and asset streaming threads) + throttled `RED4ext` / `ScriptHookRDR2` spatial chunk extractor. Confined via `SetProcessDefaultCpuSets` (Win32) / `L3=0` `cpuset` (Linux).
+   - **CCD1 (Physical Cores 8–15 | Isolated `32 MiB` L3, `LLC=1`):** Pinned exclusively to `libfpv-server` via topology-queried `SetThreadSelectedCpuSets` + MMCSS `"Pro Audio"` (`AVRT_PRIORITY_CRITICAL`), with SMT siblings masked off on hard-realtime cores so Windows Game Mode never parks or throttles CCD1.
+2. **Sub-Stepped Zen 5 512-bit AVX-512 Vectorization (`64 kHz` Physics inside `8 kHz` Frames):**
+   - One `zmm` register holds **16 `float`s** (`64 B` cache line)—evaluating all **16 radial stations** of a rotor blade (inflow kinematics, 360° Re-scaled Viterna–Corrigan polars, Prandtl tip/root loss, `__mmask16` damage clipping, and 2-mode flap/twist aeroelasticity) in **one branchless SIMD pass**.
+   - Rather than risking `15.625 µs` OS thread wakeup jitter, Core 8 runs **8 back-to-back AVX-512 sub-steps of $\Delta t = 15.625\text{ µs}$ (`64 kHz`)** per `125 µs` (`8 kHz` `ICM-42688-P`) virtual IMU frame (or `20` sub-steps per `312.5 µs` `BMI270` frame), with a clean `2×8` float `AVX2` fallback for single-CCD / Intel systems.
+3. **Scalable `8.0 GiB` Non-Pageable DDR5 World, Rewind & Telemetry Arena (`96 GB` Host):**
+   - Retains an entire **$2\text{ km} \times 2\text{ km}$ Night City / Saint Denis district (`4.0 GiB` LRU `JoltPhysics` BVH + pre-built `2,048 B` `SdfMaterialBrick` atlas)** in `2 MiB` Large/Huge Pages so re-flying lines never re-queries the host engine.
+   - Dedicates **`2.0 GiB`** to lossless **`8 kHz` `.bbl` Blackbox telemetry** and rolling **`64 kHz` `F9` Instant Rewind** state/wake snapshots with zero SSD write stutters.
+4. **RTX 5070 Blackwell (`sm_120`) 8-SM Green Context Acceleration:**
+   - Live silicon verification on `GB205` confirms `minSmPartitionSize = 8`, `smCoscheduledAlignment = 8`, and `persistingL2CacheMaxSize = 30.00 MiB`.
+   - Isolates **`8 SMs`** inside a CUDA 13.4 Green Context—leaving **`40 SMs` and `>11 GB` of GDDR7** untouched for Path Tracing + DLSS 4 Multi-Frame Generation—running an L2-pinned **`4,000 Hz` $64^3$ Esoteric-Pull inner wake (`12 MiB`)**, a bandwidth-safe **`500 Hz` $128^3$ (`78 MiB`) or `125 Hz` $256^3$ (`616 MiB`) Esoteric-Pull outer canyon solver**, a **`64 MiB` active `SdfMaterialBrick` window**, and **5.8 GHz ITU-R P.2040-3 multipath RF ray-marching**.
+5. **Firmware-in-the-Loop & Physical Aeroacoustics:**
+   - Real **Betaflight 2025.12 (`SimITL`)** (plus optional Stage 4 `BossHobby/QUICKSILVER`), asynchronous `125–1,000 Hz` ExpressLRS 11-bit gating, forward-splatted **Farassat Formulation 1A** "prop bark" synthesis, and 2-stage CMOS rolling-shutter rotors protected by `sl::kBufferTypeReactiveMaskHint` (`= 36`).
 
 ---
 
 ## 2. Ryzen 9 9950X CCD1 Core-Pinning Topology
 
-Enforced programmatically at plugin/daemon startup by querying hardware cache/core topology (`GetSystemCpuSetInformation` / `GetLogicalProcessorInformationEx` on Win32, `/sys/devices/system/cpu/` L3 index `1` on Linux — see [HARDWARE_TOPOLOGY.md](HARDWARE_TOPOLOGY.md) for OS-specific logical ID ordering):
+Resolved dynamically at startup via `GetSystemCpuSetInformation` (`LastLevelCacheIndex` + `CoreIndex` on Win32) or `/sys/devices/system/cpu/cpu*/cache/index3/id` (Linux — see [`HARDWARE_TOPOLOGY.md`](HARDWARE_TOPOLOGY.md)):
 
 | CCD1 Physical Core | Win32 Logical (Primary / SMT) | Linux Logical (Primary / SMT) | Assigned Subsystem | Rate / Trigger | L3 / SIMD Profile |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Core 8** | Thread 16 / *17 Parked* | CPU 8 / *24 Parked* | **Master HIL Hard-Realtime Loop:** 6-DOF RK4/Symplectic, AVX-512 BEMT (16–32 radial stations/rotor), Duct Aero, 2-RC LiPo + ESC PWM/Back-EMF, Virtual IMU AA Filter. | **`64,000 Hz` (`15.625 µs`)** | `fp64` state + `fp32` AVX-512 (`zmm0–zmm31`); 100% L1D (`48 KB`) resident. |
-| **Core 9** | Thread 18 / *19 Parked* | CPU 9 / *25 Parked* | **Firmware & Radio Bus Gate:** Steps `SimITL` (Betaflight 2025.12) or `Quicksilver` + `SDL3`/`hidapi` raw `1,000 Hz` USB radio polling + `125–1,000 Hz` CRSF packetizer. | **`2 / 4 / 8 kHz` FC** + **`1 kHz` USB** | Isolates branch-heavy firmware C code from Core 8's branch predictor; communicates via L3 SPSC cache line (`< 12 ns` intra-CCD). |
-| **Core 10** | Thread 20 / *21 Parked* | CPU 10 / *26 Parked* | **High-Rate `JoltPhysics` Swept CCD & Structural Flex:** Continuous swept-blade/duct contact queries against the RAM-cached $1\text{ km}^2$ `Jolt` BVH + shattered prop fragment trajectories. | **`16 kHz – 32 kHz`** | Fits hot local BVH nodes directly inside CCD1's `32 MB` L3 cache. |
-| **Cores 11–13** | Threads 22–27 (Active Pool) | CPUs 11–13, 27–29 (Active Pool) | **Async CPU `NanoVDB` Tile Compiler & Mesh Sanitizer:** Converts raw *Cyberpunk* PhysX / *RDR2* RAGE collision chunks into compressed `NanoVDB` SDF bricks in DDR5 RAM, pushing only active bricks over PCIe 5.0 to GPU. | **Async Job Queue (`60–250 Hz`)** | Eliminates GPU SDF build kernels completely; uses AVX-512 triangle-voxelizer. |
-| **Core 14** | Threads 28–29 | CPUs 14, 30 | **3D Spatialized Aeroacoustics Synthesizer:** Real-time blade-pass harmonic + vortex-shedding + motor stator whine audio synthesis (`libfpv` audio upgrade) based on live per-blade $\alpha$ and RPM. | **`48 kHz` Audio Block** | Pure AVX-512 additive/wavetable DSP; zero game audio thread load. |
-| **Core 15** | Threads 30–31 | CPUs 15, 31 | **CUDA Green Context Dispatcher & RAM Blackbox Recorder:** Triggers `cudaGraphLaunch`, manages PCIe 5.0 DMA staging, and writes `8 kHz` `.bbl` + `5761` WebSocket Betaflight Configurator bridge. | **`1,000 Hz` / Event** | Keeps OS/driver syscalls & NVIDIA kernel transitions off Core 8 & Core 9! |
+| **Core 8** | Thread 16 / *17 Parked* | CPU 8 / *24 Parked* | **Master HIL Loop:** `8×` sub-stepped `64 kHz` (`15.625 µs`) 6-DOF, AVX-512 16-station BEMT, 2-mode blade flex, whoop ducts, 2-RC LiHV/LiPo sag, silicone grommet + AAF virtual IMU. | **`8.0 / 3.2 kHz` Frame** (`64 kHz` $\Delta t$) | `fp64` rigid body + `fp32` AVX-512 (`zmm0–zmm31`); 100% `48 KB` L1D resident. |
+| **Core 9** | Thread 18 / *19 Parked* | CPU 9 / *25 Parked* | **Firmware & ELRS Bus Gate:** Steps `SimITL` (Betaflight 2025.12, `TASK_GYROPID_DESIRED_PERIOD=125`) + `SDL3`/`hidapi` `1 kHz` USB polling + jittered `125–1,000 Hz` 11-bit CRSF gate. | **`8.0 / 3.2 kHz` FC** + **`1 kHz` USB** | Isolates branch-dense firmware C code from Core 8's predictor via L3 SPSC line (`< 12 ns`). |
+| **Core 10** | Thread 20 / *21 Parked* | CPU 10 / *26 Parked* | **High-Rate `JoltPhysics` Swept CCD:** Swept blade-tip arc & viscoelastic whoop-duct torus (`μ_k ≈ 0.18`) queries vs. `4.0 GiB` LRU `Jolt` BVH; updates `__mmask16` intact span & plastic bend. | **`16 kHz – 32 kHz`** | Hot local BVH nodes stay resident inside CCD1's `32 MiB` L3 cache. |
+| **Cores 11–13** | Threads 22–27 (Worker Pool) | CPUs 11–13, 27–29 (Worker Pool) | **Async `Jolt` Mesh & `SdfMaterialBrick` Compiler:** Voxelizes incoming PhysX 3.4.2 / RAGE `32m` chunks into immutable `JPH::MeshShape`s and `2,048 B` `8³` SDF + ITU material bricks. | **Async Queue (`60–250 Hz`)** | Eliminates GPU SDF build kernels; stages dirty bricks into pinned PCIe 5.0 memory. |
+| **Core 14** | Threads 28–29 | CPUs 14, 30 | **Farassat Formulation 1A Aeroacoustics:** Evaluates `192` blade-station dipoles from `64 kHz` inertial $\dot{\mathbf{F}}_k$ and forward-splats via 4-tap Lagrange fractional delay to `48 kHz` stereo. | **`64 kHz -> 48 kHz` Ring** | Pure AVX-512 dipole + motor harmonic synthesis; drained via `fpv_audio_read`. |
+| **Core 15** | Threads 30–31 | CPUs 15, 31 | **CUDA Graph Dispatcher, Blackbox & Configurator Bridge:** Updates `cudaGraphExecMemcpyNodeSetParams`, triggers `cudaGraphLaunch`, drains `.bbl` ring, and serves `ws://localhost:5761`. | **`500 / 1,000 Hz` / Event** | Keeps OS/driver syscalls and WDDM/kernel transitions completely off Cores 8–10. |
 
 ---
 
-## 3. Multi-Rate Clock Hierarchy & Timing Spec
+## 3. Multi-Rate Clock Hierarchy & Subsonic Stability Spec
 
-| Clock Tier | Frequency | Period ($\Delta t$) | Hardware Executor | Exact Subsystem Operations |
+| Clock Tier | Frequency | Period ($\Delta t$) | Executor | Exact Subsystem Operations |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 0: Master Mechanical & Electrical** | `64 kHz` | `15.625 µs` | **9950X Core 8 (AVX-512)** | `fp64` 6-DOF rigid-body state, 16-station azimuthal BEMT per blade, motor inductance/back-EMF/active braking, LiPo 2-RC sag, structural frame compliance, raw mechanical IMU synthesis. |
-| **Tier 1: Swept Contact & Blade Damage** | `32 kHz` | `31.25 µs` | **9950X Core 10 (`Jolt`)** | Swept blade-tip arc & viscoelastic whoop-duct torus CCD against L3-cached `JoltPhysics` world triangles; updates per-blade span $s_{i,b}$ and bend $\Delta\beta_{i,b}$. |
-| **Tier 2: Virtual MEMS IMU Bus** | `3.2 kHz` / `8.0 kHz` | `312.5` / `125 µs` | **9950X Core 8 -> Core 9** | Exact Bosch `BMI270` (`3.2 kHz`) or TDK `ICM42688P` (`8.0 kHz`) anti-aliasing biquad cascade + thermal bias walk + motor/chipped-blade $1\text{P}/B\text{P}$ vibration harmonics. |
-| **Tier 3: Flight Controller & DShot** | `2 / 4 / 8 kHz` | `500 / 250 / 125 µs` | **9950X Core 9 (`SimITL`)** | Betaflight 2025.12 / Quicksilver PIDF, RPM Dynamic Notch filter, airmode mixer, quantized 11-bit DShot (`48–2047`), bidirectional eRPM + ESC temp/current telemetry. |
-| **Tier 4: GPU Spatial CFD & RF Solver** | `1 kHz` (Inner) / `250 Hz` (Outer) | `1.0 ms` / `4.0 ms` | **RTX 5070 (4-SM Green Ctx)** | Steps L2-pinned $64^3$ near-body LBM wake (`1 kHz`), GDDR7 $256^3$ street/canyon eddy LBM (`250 Hz`), and 5.8 GHz multipath RF rays. Writes `256-byte` `AeroFeedbackPacket` via PCIe 5.0 zero-copy. |
-| **Tier 5: RC Control Link Gate** | `125 Hz – 1,000 Hz` | `8.0 ms – 1.0 ms` | **9950X Core 9 (ELRS Gate)** | Latches `1,000 Hz` USB HID sticks into discrete CRSF packets (`150/250/333/500/F1000`) with configurable jitter & RF link drops to drive authentic Betaflight `rc_smoothing`. |
-| **Tier 6: Host Render & World Sync** | `60 Hz – 240 Hz` | Variable | **9950X CCD0 + RTX 5070 (44 SMs)** | Renders foreground 3D drone chassis + 2-stage rotor shader with DLSS 4 Reactive Mask, post-MFG OSD, and pushes newly entered world chunks to CCD1's `4 GB` RAM cache. |
+| **Tier 0: Master Mechanical & Electrical** | `64 kHz` *(sub-stepped)* | `15.625 µs` | **9950X Core 8 (`AVX-512`)** | `fp64` 6-DOF state, 16-station BEMT, 2-mode flap/twist ODEs, Bellmouth/crossflow duct forces, 2-RC LiHV/LiPo sag, grommet/AAF IMU synthesis, Farassat $\dot{\mathbf{F}}_k$ export. |
+| **Tier 1: Swept Contact & Blade Damage** | `32 kHz` | `31.25 µs` | **9950X Core 10 (`Jolt`)** | Swept blade-tip & viscoelastic duct torus CCD; updates `intact_mask` (`__mmask16`), modal inertias $(I_\beta, I_\theta)$, and centrifugal imbalance $\Delta(mr)_{m,b}$. |
+| **Tier 2: Virtual MEMS IMU & Flight Controller** | `8.0 kHz` / `3.2 kHz` | `125.0` / `312.5 µs` | **9950X Core 8 -> Core 9** | Exact `ICM-42688-P` ($D=8$, `125 µs`) or `BMI270` ($D=20$, alternating `312/313 µs` on `BF::micros_passed`) PIDF, RPM Dynamic Notch (`useDshotTelemetry`), `8 kHz` `.bbl` write. |
+| **Tier 3: Inner Near-Body GPU LBM Wake** | **`4,000 Hz`** | **`0.25 ms`** | **RTX 5070 (`8-SM` Green Ctx)** | Steps `12 MiB` L2-pinned $64^3$ Esoteric-Pull `FP16S` wake ($\Delta x_f = 0.05\text{ m}$, $3.2\text{ m}^3$, $c_{\text{lat}} = 200\text{ m/s}$, subsonic $\text{Ma}_{\text{lat}} = 0.390$ @ `45 m/s`); zero GDDR7 traffic. |
+| **Tier 4: Outer Canyon LBM & 5.8 GHz RF** | **`500 Hz`** *(or `125 Hz`)* | `2.0 ms` *(or `8.0 ms`)* | **RTX 5070 (`8-SM` Green Ctx)** | Steps world-quantized Esoteric-Pull outer canyon wake ($128^3$ `78 MiB` @ `500 Hz` default, or $256^3$ `616 MiB` @ `125 Hz`) + 33-ray 5.8 GHz ITU multipath RF solver. |
+| **Tier 5: ExpressLRS Control Link Gate** | `125 – 1,000 Hz` | `8.0 – 1.0 ms` | **9950X Core 9 (ELRS Gate)** | Quantizes `1 kHz` USB HID sticks to 11-bit CRSF (`172..1811`) with crystal drift & jitter, gating `SimITL`'s `RX_FRAME_COMPLETE` / `RX_FRAME_DROPPED`. |
+| **Tier 6: Host Render & World Sync** | `60 – 240 Hz` | Variable | **9950X CCD0 + RTX 5070 (`40 SMs`)** | `z_near = 0.005 m` CMOS rolling-shutter rotor pass (`kBufferTypeReactiveMaskHint = 36`), post-MFG OSD/RF composite, throttled `32m` world cell extraction. |
 
 ---
 
-## 4. Exact Memory Budgets: `648 MB` VRAM + `4.0 GB` Locked DDR5 RAM
+## 4. Memory Architecture (`12 GB` GDDR7 GPU + `96 GB` DDR5 Host)
 
-### 4.1 RTX 5070 (`sm_120`) Static VRAM Arena (`648 MB` Allocated / `1,024 MB` Hard Cap)
+### 4.1 RTX 5070 (`sm_120`) Static VRAM Arena (Single Startup `cudaMalloc`, Bandwidth-Governed)
 
-Allocated via **one single `cudaMalloc` at startup** (zero runtime `cudaMalloc`/`cudaFree` stalls on Blackwell):
+| GPU Buffer Name | Dimensions & Precision | Exact Size | Residency & Bandwidth Policy |
+| :--- | :--- | :--- | :--- |
+| **1. Inner $64^3$ Esoteric-Pull Wake + Macro + Flags** | $1 \times 64^3 \times 19 \times \text{FP16S}$ + $64^3 \times 4\text{ FP16}$ + $64^3\text{ u8}$ | **`12.0 MiB`** | **100% Pinned in `30 MiB` Persisting L2** (`hitRatio = 1.0f`, `~0 GB/s` GDDR7 traffic @ `4 kHz`) |
+| **2. Outer Canyon Esoteric-Pull Grid + Flags** | **`128³` Balanced (`500 Hz`)** *or* **`256³` High-Domain (`125 Hz`)** | **`78.0 MiB`** *or* **`616.0 MiB`** | `cudaAccessPropertyStreaming` (`81.8 GB/s` Balanced / `161.5 GB/s` High-Domain — preserves Path Tracing FPS) |
+| **3. Active Sparse `SdfMaterialBrick` Window** | Double-buffered `2 × 32 MiB` (`16,384` `2,048 B` `8³` bricks/bank) | **`64.0 MiB`** | Async PCIe 5.0 DMA via `cudaGraphExecMemcpyNodeSetParams`; $O(1)$ Morton spatial hash |
+| **4. 5.8 GHz ITU Multipath RF + Shared Link Tex** | 33-ray state + `512 × 512` `RGBA16F` DX12/VK external interop | **`12.0 MiB`** | External semaphore interop with post-MFG shader |
+| **5. CUDA Graph, Actuator Splat & 64-Station Probe** | Control block + rotor force splat + wake trilinear probe | **`6.0 MiB`** | Device-resident persistent graph scratch |
+| **TOTAL STATIC VRAM ALLOCATED** | **Single `cudaMalloc` (Zero Runtime Allocations)** | **`172.0 MiB`** *(Balanced)* / **`710.0 MiB`** *(High-Domain)* | **Leaves `11.3 – 11.8 GiB` Free on 12 GB RTX 5070** |
 
-| GPU Buffer Name | Dimensions & Precision | Purpose | Exact Size | Cache / Residency Policy |
-| :--- | :--- | :--- | :--- | :--- |
-| **1. Inner Near-Body LBM Wake (Ping-Pong)** | $2 \times 64^3 \times 19 \times \text{FP16S}$ | `1 kHz` local propwash, duct lip suction, wall/ceiling/ground cushion ($0.8\text{m}^3$–$2.5\text{m}^3$). | `20.0 MB` | **Pinned in 48 MB L2** (`cudaAccessPropertyPersisting`) |
-| **2. Outer Street/Canyon LBM Grid (Ping-Pong)** | $2 \times 256^3 \times 19 \times \text{FP16S}$ | `250 Hz` macro urban/canyon turbulence, building downdrafts, train/AV wakes ($32\text{m}^3$–$64\text{m}^3$). | `598.0 MB` | Streaming GDDR7 (`672 GB/s`) |
-| **3. Active Sparse `NanoVDB` Window** | Pre-built bricks DMA'd from 9950X RAM | Solid boundary bounce-back masks for LBM fluid + 5.8 GHz RF ray-marching (`64m` local active window). | `12.0 MB` | Read-Only L1/Texture Cache *(Saved `276 MB` VRAM via CPU RAM offload!)* |
-| **4. 5.8 GHz Multipath RF + OSD Interop** | Ray state + $512 \times 512$ RGBA16F Shared Tex | Fresnel polarization reflections, knife-edge diffraction, analog snow/HDZero macroblock mask (`DX12`/`VK` interop). | `12.0 MB` | External Shared Memory |
-| **5. CUDA Graph & DMA Staging Descriptors** | Double-buffered PCIe 5.0 upload + Graph state | Zero-CPU-overhead `cudaGraphLaunch` & async `NanoVDB` brick swaps from Core 15. | `6.0 MB` | L2 Resident |
-| **6. Unallocated Safety Guard Below 1 GB Cap** | Reserved VRAM breathing room | Protects *Cyberpunk 2077* Path Tracing + DLSS 4 Multi-Frame Generation on 12 GB RTX 5070. | `376.0 MB` *(Free)* | N/A |
-| **TOTAL GPU VRAM USED / CAP** | — | — | **`648.0 MB` / `1,024 MB`** | **5.3% of 12 GB Card** |
+### 4.2 Ryzen 9 9950X Non-Pageable DDR5 Arena (`8.0 GiB` Primary on `>=64 GiB` Hosts; 3-Tier Scalable)
 
-### 4.2 Ryzen 9 9950X Locked Non-Paged DDR5 Arena (`4,096 MB` / `4.2%` of 96 GB RAM)
-
-Allocated via `VirtualAlloc(..., MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES)` + `VirtualLock` on Win32 or `mmap(..., MAP_HUGETLB)` + `mlock` on Linux (`2 MB` TLB Large Pages eliminate TLB misses across CCD1):
-
-| System RAM Buffer Name | Allocation Size | Purpose |
-| :--- | :--- | :--- |
-| **1. Persistent District `JoltPhysics` BVH Cache** | `1,536 MB` | Caches full-resolution static + dynamic collision triangles across an entire $1.5\text{ km} \times 1.5\text{ km}$ Night City / RDR2 region—zero re-extraction when re-flying lines or resetting to spawn! |
-| **2. Pre-Compiled `NanoVDB` World SDF Tile Atlas** | `1,536 MB` | Background-compiled (`Cores 11–13`) sparse SDF bricks with material/permittivity tags ready for instant PCIe 5.0 x16 (`64 GB/s`) DMA into the GPU's `12 MB` active window. |
-| **3. In-Memory `64 kHz` Replay & `.bbl` Blackbox Ring** | `768 MB` | Stores 30+ minutes of lossless `8 kHz` Betaflight Blackbox logs + instant **rewind/ghost-drone replay telemetry** (`F9 Instant Rewind` after a crash without disk I/O!). |
-| **4. UIUC Airfoil Polar LUTs + Wavetable Audio + IPC** | `256 MB` | High-density Reynolds/Mach/$\alpha$ bicubic spline tables (`[-180°, +180°]`), acoustic impulse responses, and `cudaHostAllocMapped` PCIe 5.0 zero-copy rings. |
+| Host DDR5 Sub-Arena | Primary Size (`96 GB` Host) | Fallback (`16–32 GB` Host) | Purpose |
+| :--- | :---: | :---: | :--- |
+| **1. District `JoltPhysics` BVH + `SdfMaterialBrick` LRU Cache** | `4,096 MiB` | `512 – 1,024 MiB` | Caches full static/kinematic `JPH::MeshShape`s and pre-built `8³` SDF + ITU material bricks across a $2\text{ km} \times 2\text{ km}$ Night City / RDR2 region. |
+| **2. Lossless `64 kHz` `F9` Rewind + `8 kHz` `.bbl` Ring** | `2,048 MiB` | `256 MiB` | Instant zero-loading-screen crash rewind (`5–60 s`) + asynchronous lossless Betaflight Blackbox recording (`FpvBlackboxRing`). |
+| **3. Pinned PCIe 5.0 Staging, Airfoil LUTs & IPC Rings** | `512 MiB` | `128 MiB` | `cudaHostRegister` DMA brick staging, 360° polar tables, Farassat 65,536-sample audio ring, and lock-free SPSC shared-memory fast-path. |
+| **4. Reserved Headroom Inside `2 MiB` Large-Page Block** | `1,536 MiB` | `128 – 640 MiB` | Contiguous reserve for multi-preset switching and telemetry analysis without dynamic OS page faults. |
 
 ---
 
-## 5. Physics, Aeroacoustics & Electromechanical Spec
-
-### 5.1 AVX-512 16-Station Azimuthal BEMT + Structural Blade Flex (`64 kHz`)
-With Zen 5's native 512-bit FPU on Core 8, upgrade radial discretization from 8 coarse stations to **$N_r = 16$ radial stations per blade** packed natively into a single 16-float `__m512` register (`zmm`):
-- **True 3D Local Velocity per Station:** Evaluates $\mathbf{U}_{i,b,k} = \mathbf{v}_{\text{body}}(\mathbf{r}_{i,b,k}) + \dot{w}_{\text{flap}}(r_k)\hat{\mathbf{n}} - \mathbf{v}_{\text{LBM}}(\mathbf{r}_{i,b,k})$ using trilinearly interpolated 3D velocity gradients from the RTX 5070's L2-pinned $64^3$ inner LBM wake grid.
-- **Aeroelastic Torsional Twist & Flapping:** Models thin polycarbonate whoop props (`HQ Ultralight` / `Gemfan 31mm`) flattening pitch under high load (prop washout on punch-outs) vs. stiff glass-infused carbon/PC `5.1"` props via a 2-mode Euler-Bernoulli beam ODE per blade.
-- **White-Box Blade Chipping, Bending & Gyro Harmonics:** Swept `32 kHz` `JoltPhysics` contacts on Core 10 truncate radial mask `k_active` (`__mmask16` AVX-512 predicate register!) and add permanent plastic bend $\Delta\beta_{i,b}$. Centrifugal mass imbalance $\mathbf{F}_{\text{imbalance}, i}(t)$ and asymmetric aerodynamic torque ripple feed directly into the 6-DOF frame compliance matrix, generating organic $1\times\text{RPM}$ and $B\times\text{RPM}$ gyro vibrations in `SimITL`.
-
-### 5.2 Ducted Whoop & Cinewhoop Aerodynamics
-- **Bellmouth Lip Suction & Shroud Thrust Augmentation:** $+12\%$ to $+22\%$ static thrust bonus decaying smoothly with advance ratio $\mu$.
-- **Crossflow Momentum Drag & Nose-Up Pitch Moment:** Models inlet flow turning $90^\circ$ into vertical shrouds above the CG, producing authentic high-speed forward pitch-up resistance and ceiling/wall Venturi suction inside tight *Cyberpunk* vents and *RDR2* saloons.
-- **Viscoelastic Guard Collisions:** Swept torus spring-damper contacts ($\mu_k \approx 0.18$) allow full-throttle wall-rides and gap ricochets without rigid-body snagging.
-
-### 5.3 Coupled Powertrain (`64 kHz` `fp64` Stiff-Safe Integration)
-- **2-RC LiPo / LiHV Equivalent Circuit:** Supports `1S 300mAh LiHV (4.35V)` folded-cell vs. `BT2.0` connector resistance (critical for 65mm whoop sag!) up to `6S 1300mAh / 8S LiPo` packs, modeling $V_{\text{OCV}}(SoC)$, internal resistance $R_0(T, SoC)$, and $R_1 C_1 / R_2 C_2$ polarization recovery.
-- **ESC & Motor Winding Physics:** Models `Bluejay 48kHz/96kHz PWM` (whoops) vs. `BLHeli_32 / AM32` variable PWM, stator iron losses, winding copper heating $\dot{T}_{\text{coil}}$ (up to thermal demagnetization/smoke on jammed turtle-mode props!), and regenerative active braking.
-
-### 5.4 Real-Time Physical Aeroacoustics (Core 14)
-Replaces pitch-shifted static WAV loops with physical synthesis: mixes **Gutin rotational thickness/loading tone** (driven by instantaneous per-blade $dL/dt$ during snap rolls—producing that unmistakable FPV **"prop bark / rip"** when blades slap their own LBM wake vortices!), broadband trailing-edge vortex shedding, and ESC PWM/motor stator whine.
-
----
-
-## 6. Visual Integration ("Props in View", DLSS 4 & Rewind)
-
-1. **Two-Stage Rotor Shader:**
-   - **`< 850 RPM`:** True 3D blade mesh rotated by integrated phase $\theta_{i,b}$, using vertex clip-planes and bend offsets from Core 10's per-blade damage mask $s_{i,b}$.
-   - **`>= 850 RPM`:** Procedural curved rotor-cone blur shader integrating blade occupancy across CMOS rolling-shutter exposure time, preserving strobe harmonics and chipped-tip transparency arcs.
-2. **DLSS 4 & TAA Immunity:** Writes `1.0` into REDengine 4's Streamline **DLSS Reactive Mask** and RAGE's **TAA Responsive Stencil** for frame standoffs, ducts, and rotor cones; hooks swapchain present **post-DLSS Multi-Frame Generation** for razor-sharp MAX7456 / HDZero / Walksnail OSD rendering.
-3. **Foreground Near-Plane Pass (`z_near = 0.005m`):** Renders the local chassis (`18–55 mm` from lens) cleanly without clipping before applying camera lens distortion and RTX 5070 5.8 GHz multipath analog tear / digital macroblocking.
-4. **Zero-Latency RAM Instant Rewind (`F9`):** Because `768 MB` of locked DDR5 RAM records state snapshots continuously, pressing `F9` after clipping a neon sign rewinds drone state + LBM wake seed 5–30 seconds instantly with zero loading screen.
-
----
-
-## 7. Host Game Integration Matrix (*Cyberpunk 2077* vs. *RDR2*)
+## 5. Host Game Integration Matrix (*Cyberpunk 2077* vs. *Red Dead Redemption 2*)
 
 | Layer | *Cyberpunk 2077* (REDengine 4 / DX12) | *Red Dead Redemption 2* (RAGE / Vulkan & DX12) |
 | :--- | :--- | :--- |
-| **Plugin Stack** | Native C++20 **`RED4ext`** + **`ArchiveXL`** custom `.ent`/`.mesh` frames (bypasses *Night City FPV*'s CET Lua + RTTI overhead and render-coupled tick jitter). | Native **`ScriptHookRDR2` `.asi`** shim, wired via locked DDR5 shared memory to the `libfpv-hetero` CCD1/CUDA backend. |
-| **World & AI Anchor** | Keep V anchored at a "field goggles rig" while piloting a native `entEntity` drone; maintains dual-bubble sector streaming, minimap, NCPD/turret detection, and Smart-weapon lock warnings. | Keep Arthur/John anchored while holding secondary RAGE streaming focus (`SET_FOCUS_POS_AND_VEL`) on the quad; integrates lawmen/NPC gunfire hitscan directly into per-blade/frame damage. |
-| **Geometry Pipeline** | Extracts raw REDengine **PhysX 4** static/kinematic triangles on CCD0 once per entered `32m` spatial cell -> pushes to CCD1's **`3.0 GB` RAM `Jolt` + `NanoVDB` cache**. | Extracts RAGE static collision bounds + dynamic trains/wagons into CCD1's RAM cache; maps foliage material IDs to canopy drag + twig prop-strike probability. |
-| **Environmental CFD** | Injects megabuilding street-canyon wind profiles, HVAC exhaust plumes, and passing AV/NCART velocity vectors into the RTX 5070's $256^3$ outer LBM grid. | Injects RAGE dynamic weather gusts, canyon thermal updrafts, waterfall/river boundary velocities, and steam-train exhaust plumes into the $256^3$ outer LBM grid. |
+| **Plugin Stack** | Native C++20 **`RED4ext.SDK`** + **`ArchiveXL`** + **`Codeware`** client shim (`MIT` IPC boundary to `libfpv-server`). | Native **`ScriptHookRDR2` `.asi`** client shim (`MIT` IPC boundary to `libfpv-server`). |
+| **World Streaming** | V (`PlayerPuppet`) anchors launch spot while `CameraSystem` + predictive observer entity ($\mathbf{p} + 0.5\mathbf{v}$) streams Night City sectors. | Arthur/John anchored at home while `SET_FOCUS_POS_AND_VEL` (`0x25F6EF88664540E2`) + `SET_HD_AREA` streams RAGE sectors (`CLEAR_FOCUS` `0x86CCAF7CE493EFBE` on exit). |
+| **Collision Extraction** | Resolves `PxGetPhysics` (`PhysX3_x64.dll` 3.4.2) using ABI-aligned `PxShape.h` (slot 6 `getReferenceCount()`), `PX_DEFAULT_CLIENT`, and **`1,024 m` Scene 0 origin offset**; extracts `eTRIANGLEMESH`, `eBOX`, `eCONVEXMESH`, `eHEIGHTFIELD` while skipping character capsules. | Prologue-checked RAGE static bound reader paired with patch-proof `START_SHAPE_TEST_CAPSULE` (`0x28579D1B8F8AAC80`) lookahead sweep fan. |
+| **DLSS 4 & OSD** | `z_near = 0.005 m` rotor pass tags `sl::kBufferTypeReactiveMaskHint` (`= 36`) via `slSetTagForFrame`; OSD uses `kBufferTypeUIColorAndAlpha` (`= 23`) or post-MFG swapchain `Present`. | Vulkan/DX12 Streamline `kBufferTypeReactiveMaskHint` (`= 36`) / RAGE TAA stencil + post-Present OSD/RF composite. |
 
 ---
 
-## 8. Open-Source Stack & License Compliance
-
-- **GPL-3.0 Core (`libfpv-hetero-daemon` or GPL Plugin):** `hammerill/libfpv`, `AJ92/SimITL` (Betaflight 2025.12), `ExpressLRS/ExpressLRS` (`crsf_protocol`), plus MIT-licensed `BossHobby/QUICKSILVER` when linked into the daemon.
-- **Permissive MIT / Apache-2.0 / BSD / Public Domain Modules:** `jrouwe/JoltPhysics` (MIT), `AcademySoftwareFoundation/openvdb` `NanoVDB` (Apache-2.0), `UIUC Propeller & Airfoil Databases` + `ramcdona/PropDBTools` (BSD-2-Clause) + `peterdsharpe/NeuralFoil` (MIT), `wopss/RED4ext.SDK`, `psiberx/cp2077-archive-xl`, `psiberx/cp2077-codeware`, `NVIDIA-RTX/Streamline` (MIT), `NVIDIA/warp` (Apache-2.0), plus clean-room CUDA `sm_120` D3Q19 `FP16S` LBM kernels based on published `Esoteric Pull` / Cumulant LBM papers.
-
----
-
-## 9. Lock-Free Heterogeneous Dataflow Diagram
+## 6. Lock-Free Heterogeneous Dataflow Diagram
 
 ```text
 ┌────────────────────────────── AMD RYZEN 9 9950X (96 GB DDR5) ──────────────────────────────┐
 │                                                                                            │
-│  [CCD0: Cores 0-7 | 32MB L3]                 [CCD1: Cores 8-15 | Isolated 32MB L3]         │
-│   ├─ Cyberpunk 2077 / RDR2 Engine             ├─ Core 8 (64kHz AVX-512): 6DOF + 16-St BEMT │
-│   ├─ RED4ext / ScriptHook Pose Reader         ├─ Core 9 (2-8kHz): SimITL / Quicksilver FC  │
-│   └─ New 32m Cell Extractor ──(Lock-Free)──►  ├─ Core 10 (32kHz): Jolt Swept Blade/Duct CCD│
-│                                               ├─ Cores 11-13: Async AVX-512 NanoVDB Builder│
-│  [4.0 GB VirtualLock Large-Page DDR5 Arena]   ├─ Core 14 (48kHz): Physical Prop Bark Audio │
-│   ├─ 1.5 GB District Jolt BVH Cache           └─ Core 15 (1kHz): CUDA Dispatcher & .bbl    │
-│   ├─ 1.5 GB Pre-Built NanoVDB Tile Atlas               │                     ▲             │
-│   └─ 768 MB Instant Rewind + 8kHz Blackbox             │ (12MB Active Bricks)│ (256B Zero  │
-└────────────────────────────────────────────────────────┼─────────────────────┼─ Copy Map) ─┘
-                                                         ▼   PCIe 5.0 x16      │
+│  [CCD0: Cores 0-7 | 32 MiB L3]                [CCD1: Cores 8-15 | Isolated 32 MiB L3]      │
+│   ├─ Cyberpunk 2077 / RDR2 Engine              ├─ Core 8 (8kHz×8=64kHz): AVX-512 16-St BEMT│
+│   ├─ RED4ext / ScriptHook SPSC Client          ├─ Core 9 (8/3.2kHz): SimITL + 11b ELRS Gate│
+│   └─ PhysX 3.4.2 / RAGE Cell Extractor ─────►  ├─ Core 10 (32kHz): Jolt Swept Blade/Duct   │
+│      (1024m Origin + Slot-6 Safe)              ├─ Cores 11-13: Jolt + 2KB SdfMaterialBrick │
+│  [8.0 GiB Scalable Large-Page DDR5 Arena]      ├─ Core 14 (64k->48kHz): Farassat 1A Audio  │
+│   ├─ 4.0 GiB 2km² Jolt BVH + SDF Brick LRU     └─ Core 15: CUDA Graph DMA, .bbl & :5761 WS │
+│   └─ 2.0 GiB F9 Instant Rewind + 8kHz .bbl              │                     ▲            │
+└─────────────────────────────────────────────────────────┼─────────────────────┼─ (64-St    │
+                                                          ▼   PCIe 5.0 x16      │   Wake)    │
 ┌─────────────────────────── NVIDIA RTX 5070 (12 GB GDDR7, sm_120) ──────────────────────────┐
-│  [44 SMs + All Tensor/RT Cores: Host Game + DLSS 4 MFG + 2-Stage Rotor & Post-MFG OSD]     │
-│  [4 SMs Green Context | 648 MB Static VRAM Arena (< 1 GB Cap)]:                            │
-│   ├─ 20 MB Inner 64³ FP16S LBM Wake (1000 Hz, Pinned in 48 MB L2 Cache)                    │
-│   ├─ 598 MB Outer 256³ FP16S Street/Canyon LBM (250 Hz, GDDR7 Streaming)                   │
-│   └─ 12 MB Active NanoVDB Window + 12 MB 5.8 GHz Multipath RF DX12/VK Shared Texture       │
+│  [40 SMs + All Tensor/RT Cores: Host Game + DLSS 4 MFG + z_near=5mm Rotor + Post-MFG OSD]  │
+│  [8 SMs Green Context | 172 MiB Balanced / 710 MiB High-Domain Static VRAM Arena]:         │
+│   ├─ 12 MiB Inner 64³ Esoteric-Pull FP16S Wake (4,000 Hz, 100% Pinned in 30 MiB L2)        │
+│   ├─ 78 MiB (128³ @ 500 Hz) or 616 MiB (256³ @ 125 Hz) Outer Canyon Esoteric-Pull LBM      │
+│   └─ 64 MiB Active SdfMaterialBrick Window + 12 MiB 5.8 GHz ITU Multipath RF Interop       │
 └────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## 7. Anti-Spec-Creep Execution Gates & Explicit Non-Goals
+
+To ship cleanly without stalling inside closed-source game processes, implementation is gated across **four strict, testable stages**:
+
+1. **Stage 1 — Standalone `libfpv-hetero` HIL + $64^3$ L2 LBM + Farassat 1A Testbed (`Zero Game Process Dependency`):**
+   - Bring up CCD1 pinning, scalable DDR5 arena (`AVX-512` + `AVX2` fallback), `64 kHz` sub-stepped 16-station BEMT + 2-RC sag, `SimITL` (`8 kHz` / `3.2 kHz` + 11-bit ELRS gate + `.bbl` ring), RTX 5070 `8-SM` Green Context $64^3$ `4 kHz` L2 wake, `32 kHz` `JoltPhysics` swept blade chipping, and Farassat 1A "prop bark" inside a fast standalone test harness (<2 s iteration loop).
+2. **Stage 2 — *Cyberpunk 2077* Native Integration (`RED4ext` + PhysX 3.4.2 + DLSS 4 Hooks):**
+   - Connect `cp2077_red4ext` client shim via lock-free SPSC shared memory, bring up the `PhysX3_x64.dll` Scene 0 `1,024 m`-origin chunk extractor (`PxShape` slot-6 safe), `z_near = 0.005 m` CMOS rolling-shutter rotor pass (`kBufferTypeReactiveMaskHint = 36`), and tear-free post-MFG OSD.
+3. **Stage 3 — Outer Canyon LBM + Volumetric 5.8 GHz ITU Multipath RF:**
+   - Enable the nested world-quantized outer canyon grid (`128³ @ 500 Hz` / `256³ @ 125 Hz`), Filippova–Hänel halo coupling, 33-ray 5.8 GHz RHCP/LHCP Fresnel + knife-edge diffraction ray-marcher, and Analog NTSC / HDZero 36-slice link shaders.
+4. **Stage 4 — *Red Dead Redemption 2* (`ScriptHookRDR2`) & Optional `QUICKSILVER` Backend:**
+   - Port the proven SPSC host shim to RAGE (`SET_FOCUS_POS_AND_VEL` + `START_SHAPE_TEST_CAPSULE` fallback) and wire the portable C11 `quicksilver_sitl_shim.c` into `FpvFirmwareVTable`.
+
+### Explicit Non-Goals (Cut Spec Creep)
+- **No redundant byte-level UART CRSF serializer/parser:** `SimITL` `#undef`s `USE_SERIALRX_CRSF`; 11-bit quantization + `SimITL`'s patched `rxRcFrameStatus` achieves bit-identical Betaflight `rc_smoothing` behavior with zero dead protocol code.
+- **No GPU triangle-to-SDF voxelizer kernels:** CPU Cores 11–13 compile `2,048 B` `SdfMaterialBrick`s asynchronously in DDR5, keeping the `8-SM` GPU Green Context 100% dedicated to LBM and RF ray-marching.
+- **No warhead / combat / multiplayer scope bloat (`LIBFPV_KAMIKAZE` disabled):** Pure flight dynamics, aerodynamics, RF physics, and audiovisual fidelity.

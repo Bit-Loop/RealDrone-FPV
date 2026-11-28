@@ -1,6 +1,6 @@
-# `src/gpu_blackwell/` — RTX 5070 (`sm_120`) 4-SM Green Context LBM & 5.8 GHz RF (`Core 15` Dispatch)
+# `src/gpu_blackwell/` — RTX 5070 (`sm_120`) `8-SM` Green Context LBM & 5.8 GHz ITU RF (`Core 15` Dispatch)
 
-Strictly capped at **`648 MB` static VRAM** (`< 1,024 MB` hard cap, single startup `cudaMalloc`, zero runtime allocations) inside a 4-SM CUDA 13.4 Green Context (`44 SMs` left untouched for the host game + DLSS 4 MFG):
-- **`20 MB` Inner $64^3$ D3Q19 `FP16S` LBM Wake (`1,000 Hz`):** Pinned in Blackwell's `48 MB` L2 cache (`cudaAccessPropertyPersisting`) for near-body propwash, duct suction, and ground/wall/ceiling cushion.
-- **`598 MB` Outer $256^3$ D3Q19 `FP16S` Street/Canyon LBM (`250 Hz`):** GDDR7 streaming macro urban wakes, HVAC/steam plumes, canyon gusts, and passing AV/train wakes.
-- **`12 MB` Active `NanoVDB` Solid Boundary Window** + **`12 MB` 5.8 GHz Multipath RF Ray-Marching & DX12/Vulkan Shared OSD/Video Link Mask**.
+Runs inside an isolated **`8-SM` CUDA 13.4 Green Context** (`minSmPartitionSize = 8`, leaving **`40 SMs`** untouched for the host game + DLSS 4 MFG) over a single static `cudaMalloc` (`172 MiB` Balanced / `710 MiB` High-Domain):
+- **`12.0 MiB` Inner $64^3$ D3Q19 `FP16S` Esoteric-Pull Wake (`4,000 Hz`, $\Delta x_f = 0.05\text{ m} \implies 3.2\text{ m}^3$):** Pinned **100% inside the `30.00 MiB` persisting L2 carveout** (`~0 GB/s` GDDR7 bus traffic; subsonic $\text{Ma}_{\text{lat}} = 0.390$ @ `45 m/s`).
+- **`78.0 MiB` ($128^3$ @ `500 Hz` Default) or `616.0 MiB` ($256^3$ @ `125 Hz` High-Domain) Outer Canyon Esoteric-Pull LBM:** World-quantized street/canyon wakes coupled via Filippova–Hänel non-equilibrium halo rescaling (`81.8 GB/s` / `161.5 GB/s` GDDR7).
+- **`64.0 MiB` Double-Buffered `SdfMaterialBrick` Window** (`2 × 32 MiB` streamed via `cudaGraphExecMemcpyNodeSetParams`) + **`12.0 MiB` 33-Ray 5.8 GHz ITU-R P.2040-3 RHCP/LHCP Fresnel & Knife-Edge Diffraction Solver**.

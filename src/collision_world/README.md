@@ -1,4 +1,4 @@
-# `src/collision_world/` — `32 kHz` `JoltPhysics` Swept CCD & Async `NanoVDB` Builder (`Core 10` & `Cores 11–13`)
+# `src/collision_world/` — `32 kHz` `JoltPhysics` Swept CCD & Async `SdfMaterialBrick` Compiler (`Core 10` & `Cores 11–13`)
 
-- **Core 10 (`16–32 kHz`, SMT parked):** Swept blade-tip arc & viscoelastic whoop-duct torus (`μ_k ≈ 0.18`) continuous collision queries against the persistent `1.5 GB` ($1.5\text{ km}^2$) `JoltPhysics` BVH cache; emits per-blade span truncation $s_{i,b}$ and plastic bend $\Delta\beta_{i,b}$.
-- **Cores 11–13 (`60–250 Hz` Worker Pool):** Background AVX-512 triangle voxelizer & sanitizer compiling incoming host-engine `32m` spatial chunks into the `1.5 GB` `NanoVDB` sparse SDF + RF-permittivity tile atlas in DDR5 RAM.
+- **Core 10 (`16–32 kHz`, SMT parked):** Swept blade-tip arc & viscoelastic whoop-duct torus (`μ_k ≈ 0.18`) continuous collision queries against the persistent `4.0 GiB` ($2\text{ km}^2$) LRU `JoltPhysics` BVH cache; updates per-blade `intact_mask` (`__mmask16`), modal inertias $(I_\beta, I_\theta)$, plastic bend $\Delta\theta_{\text{bend}}$, and centrifugal eccentricity $\Delta(mr)_{m,b}$.
+- **Cores 11–13 (`60–250 Hz` Worker Pool):** Background mesh compiler converting incoming PhysX 3.4.2 / RAGE `32m` spatial cells into immutable `JPH::MeshShape`s and `2,048-byte` (`alignas(256)`) `8³` `SdfMaterialBrick`s (`64 B` `solid_mask` matching `nanovdb::Mask<3>` + `1,024 B` `FP16` signed distances + `512 B` ITU-R P.2040-3 material tags).

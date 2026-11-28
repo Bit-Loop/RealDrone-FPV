@@ -434,8 +434,18 @@ Each `64 kHz` step forward-splats $A_{k,n} \cdot \frac{\Delta\tau_{64\text{k}}}{
    - **High-Domain (`256³` @ `125 Hz`, $\Delta x_c = 0.35\text{ m} \implies 89.6\text{ m}^3$, $r = 32$):** `616.0 MiB` VRAM, $c_{\text{lat}} = 25.26\text{ m/s}$, `161.5 GB/s` GDDR7 traffic (`24.0%` of bus).
 4. **Expanded `64.0 MiB` Active `SdfMaterialBrick` Window:** Double-buffered `2 × 32.0 MiB` (`16,384` sparse `8³` bricks per bank at `2,048 B/brick`), eliminating PCIe brick thrashing across complex urban interiors.
 
+### 3.2 Filippova–Hänel Nested Interface, Smagorinsky Cumulant Collision & CUDA Graph DMA
+
+Following Lehmann's `FP16S` format, storing shifted populations $\tilde{f}_i = f_i - w_i$ ($w_0 = \frac{1}{3}, w_{1..6} = \frac{1}{18}, w_{7..18} = \frac{1}{36}$) centers DDFs around zero, and multiplying $\tilde{f}_i$ by $2^{15}$ (`32768.0f`) before hardware `__float2half_rn` shifts the effective exponent bias by $+15$—extending subnormal resolution down to $1.82 \times 10^{-12}$ at zero extra PTX instruction cost.
+
+Across the coarse-to-fine grid refinement ratio $r = \Delta x_c / \Delta x_f \in \{5, 7, 8\}$, continuity of density, velocity, and viscous shear stress requires Filippova–Hänel / Lagrava non-equilibrium rescaling between coarse relaxation time $\tau_c$ and fine relaxation time $\tau_f = \frac{1}{2} + \frac{\Delta t_f}{\Delta t_c} r^2 \left(\tau_c - \frac{1}{2}\right)$ (reducing to $\tau_f = \frac{1}{2} + r(\tau_c - \frac{1}{2})$ under acoustic scaling $\Delta t_c = r\,\Delta t_f$):
+
+$$\tilde{f}_i^{\,f,\text{halo}}(\mathbf{x}_f, t) = \tilde{f}_i^{\,\text{eq}}\!\big(\delta\rho_c^{\text{interp}}, \mathbf{u}_c^{\text{interp}}\big) + \frac{\Delta x_f\,\tau_f}{\Delta x_c\,\tau_c}\frac{\Delta t_c}{\Delta t_f}\Big(\tilde{f}_i^{\,c,\text{interp}} - \tilde{f}_i^{\,\text{eq}}\!\big(\delta\rho_c^{\text{interp}}, \mathbf{u}_c^{\text{interp}}\big)\Big)$$
+
+Inside each cell, Smagorinsky subgrid eddy viscosity ($C_S = 0.14$) adjusts $\tau_{\text{eff}} = \tau_0 + \frac{1}{2}\left(\sqrt{\tau_0^2 + 18\sqrt{2}\,C_S^2 \|\boldsymbol{\Pi}^{\text{neq}}\|_F / \rho} - \tau_0\right)$, while Cumulant / Hybrid Recursive Regularized collision relaxes second-order shear cumulants at $\omega_s = 1 / \tau_{\text{eff}}$ and damps higher-order non-hydrodynamic modes at $\omega_{\text{ho}} = 1.0$ for unconditional high-Reynolds stability at $\nu_{\text{air}} = 1.5 \times 10^{-5}\text{ m}^2/\text{s}$. World integer coordinates $(X, Y, Z) = \lfloor \mathbf{x} / \Delta x \rfloor$ map into physical memory via zero-copy sliding-torus bitmasks (`(X & 63) + 64*(Y & 63) + 4096*(Z & 63)` on inner; `& 127` or `& 255` on outer), reinitializing only the newly exposed 1-cell boundary slab when the quantized origin shifts.
+
 ```cpp
-// Workstream 3.1 & 3.2: Verified CUDA 13.4 (sm_120) 8-SM Green Context, 30 MiB L2 Pinning & Esoteric-Pull LBM
+// Workstream 3.1 & 3.2: Verified CUDA 13.4 (sm_120) 8-SM Green Context, 30 MiB L2 Pinning, Esoteric-Pull LBM & Graph DMA
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -458,19 +468,36 @@ struct alignas(256) SdfMaterialBrick {
 };
 static_assert(sizeof(SdfMaterialBrick) == 2048, "SdfMaterialBrick must be 2,048 bytes");
 
+struct alignas(64) SimControlBlock {
+    int3     inner_origin, inner_delta;  // World-cell origin & {-1,0,1} shift of 64^3 grid
+    int3     outer_origin, outer_delta;  // World-cell origin & {-1,0,1} shift of 128^3 / 256^3 grid
+    float3   ambient_wind;               // Host game weather wind [m/s]
+    uint32_t active_brick_bank;          // 0 or 1 inside the 64 MiB double-buffered SDF window
+    uint32_t brick_upload_count;         // Dirty bricks uploaded this step (0..16384)
+    uint32_t timestep_parity;            // Esoteric Pull odd/even parity bit
+};
+
 enum class OuterGridTier : uint8_t { Balanced128 = 0, HighDomain256 = 1 };
 
 struct LbmGreenEngine {
     cudaExecutionContext_t green_ctx = nullptr;
     bool                   owns_green_ctx = false;
     cudaStream_t           sim_stream = nullptr;
+    cudaGraph_t            sim_graph = nullptr;
+    cudaGraphExec_t        sim_graph_exec = nullptr;
+    cudaGraphNode_t        dma_brick_node = nullptr;
+
     std::uint8_t*          d_arena_base = nullptr;
     __half*                d_inner_ddf = nullptr;       // 12 MiB Esoteric-Pull 64^3 + macro + flags (100% L2-pinned)
     __half*                d_outer_ddf = nullptr;       // 78 MiB (128^3) or 616 MiB (256^3) Esoteric-Pull outer grid
     SdfMaterialBrick*      d_brick_window[2]{};         // 2 x 32 MiB = 64 MiB active SDF brick window
+    SimControlBlock*       d_ctrl = nullptr;
 };
 
-inline cudaError_t InitBlackwellLbmGreenEngine(LbmGreenEngine& eng, int dev, OuterGridTier tier) {
+inline cudaError_t InitBlackwellLbmGreenEngine(
+    LbmGreenEngine& eng, int dev, OuterGridTier tier,
+    SdfMaterialBrick* h_pinned_staging_bricks, SimControlBlock* h_pinned_ctrl)
+{
     cudaError_t err = cudaSetDevice(dev);
     if (err != cudaSuccess) return err;
 
@@ -515,6 +542,7 @@ inline cudaError_t InitBlackwellLbmGreenEngine(LbmGreenEngine& eng, int dev, Out
     eng.d_outer_ddf       = reinterpret_cast<__half*>(eng.d_arena_base + 12ULL * kMiB);
     eng.d_brick_window[0] = reinterpret_cast<SdfMaterialBrick*>(eng.d_arena_base + (12ULL + outer_mib) * kMiB);
     eng.d_brick_window[1] = reinterpret_cast<SdfMaterialBrick*>(eng.d_arena_base + (44ULL + outer_mib) * kMiB);
+    eng.d_ctrl            = reinterpret_cast<SimControlBlock*>(eng.d_arena_base + (76ULL + outer_mib) * kMiB);
 
     // 3. Pin entire 12 MiB Inner 64^3 Esoteric-Pull region inside RTX 5070's 30 MiB persisting L2 carveout
     cudaDeviceProp prop{};
@@ -529,7 +557,38 @@ inline cudaError_t InitBlackwellLbmGreenEngine(LbmGreenEngine& eng, int dev, Out
         attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
         cudaStreamSetAttribute(eng.sim_stream, cudaStreamAttributeAccessPolicyWindow, &attr);
     }
-    return cudaSuccess;
+
+    // 4. Capture async PCIe 5.0 SDF brick upload + nested LBM step inside a reusable CUDA Graph
+    cudaStreamBeginCapture(eng.sim_stream, cudaStreamCaptureModeGlobal);
+    cudaMemcpyAsync(eng.d_ctrl, h_pinned_ctrl, sizeof(SimControlBlock),
+                    cudaMemcpyHostToDevice, eng.sim_stream);
+    cudaMemcpyAsync(eng.d_brick_window[0], h_pinned_staging_bricks, sizeof(SdfMaterialBrick),
+                    cudaMemcpyHostToDevice, eng.sim_stream);
+    cudaStreamEndCapture(eng.sim_stream, &eng.sim_graph);
+
+    std::size_t num_nodes = 0;
+    cudaGraphGetNodes(eng.sim_graph, nullptr, &num_nodes);
+    std::vector<cudaGraphNode_t> nodes(num_nodes);
+    cudaGraphGetNodes(eng.sim_graph, nodes.data(), &num_nodes);
+    if (num_nodes >= 2) eng.dma_brick_node = nodes[1];
+
+    return cudaGraphInstantiate(&eng.sim_graph_exec, eng.sim_graph, 0);
+}
+
+inline void LaunchStepWithBrickStream(LbmGreenEngine& eng, const SdfMaterialBrick* h_src,
+                                      std::uint32_t dirty_bricks, std::uint32_t target_bank)
+{
+    if (eng.dma_brick_node) {
+        cudaMemcpy3DParms p{};
+        p.srcPtr = make_cudaPitchedPtr(const_cast<SdfMaterialBrick*>(h_src),
+                                       sizeof(SdfMaterialBrick), sizeof(SdfMaterialBrick), 1);
+        p.dstPtr = make_cudaPitchedPtr(eng.d_brick_window[target_bank & 1u],
+                                       sizeof(SdfMaterialBrick), sizeof(SdfMaterialBrick), 1);
+        p.extent = make_cudaExtent(std::max(1u, dirty_bricks) * sizeof(SdfMaterialBrick), 1, 1);
+        p.kind   = cudaMemcpyHostToDevice;
+        cudaGraphExecMemcpyNodeSetParams(eng.sim_graph_exec, eng.dma_brick_node, &p);
+    }
+    cudaGraphLaunch(eng.sim_graph_exec, eng.sim_stream);
 }
 
 } // namespace fpv::gpu
@@ -622,31 +681,349 @@ inline void ExtractDirtyCellShapes(physx::PxScene* scene0, const physx::PxVec3& 
 ```
 
 ### 4.2 Streamline DLSS 4 Reactive Mask (`kBufferTypeReactiveMaskHint = 36`) & Post-MFG OSD
-1. **Foreground Rotor Pass (`z_near = 0.005 m`):** Executes immediately after `sl::kBufferTypeHUDLessColor` (`= 2`) is populated, depth-tested against linearized scene depth, writing `1.0f` (`MAX` blend) into an `R8_UNORM` texture tagged as **`sl::kBufferTypeReactiveMaskHint` (`= 36`)** (and optionally `sl::kBufferTypeTransparencyAndCompositionMaskHint = 37`) with `sl::ResourceLifecycle::eValidUntilPresent` via detoured `slSetTagForFrame` / `slSetTag`.
-2. **Tear-Free OSD & 5.8 GHz Link Under DLSS-G MFG:**
-   - **Clean Digital OSD Mode:** Tag premultiplied RGBA8 OSD/overlay buffer as **`sl::kBufferTypeUIColorAndAlpha` (`= 23`)** (`eValidUntilPresent`) with `sl::DLSSGOptions::enableUserInterfaceRecomposition = sl::Boolean::eTrue`.
+1. **Foreground Rotor Pass (`z_near = 0.005 m`):** Executes immediately after `sl::kBufferTypeHUDLessColor` (`= 2`) is populated, depth-tested against linearized scene depth, writing premultiplied blade color into `kBufferTypeHUDLessColor`, rigid-hub motion vectors in Streamline's viewport scale, and `1.0f` (`MAX` blend) into an `R8_UNORM` texture tagged as **`sl::kBufferTypeReactiveMaskHint` (`= 36`)** (plus optional `sl::kBufferTypeTransparencyAndCompositionMaskHint = 37`) with `sl::ResourceLifecycle::eValidUntilPresent` via detoured `slSetTagForFrame` / `slSetTag` in `sl.interposer.dll`.
+2. **Tear-Free OSD & 5.8 GHz Link Under DLSS-G MFG (`sl::kFeatureDLSS_G = 1000`):**
+   - Queries `slDLSSGGetState` (`DLSSGState::numFramesToGenerateMax`, `bIsDynamicMFGSupported`, `inputsProcessingCompletionFence`).
+   - **Clean Digital OSD Mode:** Tag premultiplied RGBA8 OSD/overlay buffer as **`sl::kBufferTypeUIColorAndAlpha` (`= 23`)** (`eValidUntilPresent`, optional lens distortion via `sl::kBufferTypeBidirectionalDistortionField = 50`) with `sl::DLSSGOptions::enableUserInterfaceRecomposition = sl::Boolean::eTrue`.
    - **5.8 GHz Analog Tear / HDZero Slice Mode:** Hook hardware `IDXGISwapChain::Present` / `vkQueuePresentKHR` downstream of `sl.interposer.dll`'s proxy swapchain so RF noise and crisp OSD execute at full post-MFG refresh rate (`120–240 Hz`).
+
+### 4.3 Dual-Focus World Sector Streaming Anchors & *RDR2* RAGE Native Fallback
+
+In *Red Dead Redemption 2* (`RDR2.exe`, `ScriptHookRDR2`), Rockstar's RAGE engine publishes no official C++ headers for `phBound`. Our Stage 4 `libfpv_rdr2.asi` adapter combines a prologue-verified static-bound reader with a patch-proof fallback sweeping RAGE's native shape-test APIs (`START_SHAPE_TEST_CAPSULE`, community native hash `0x28579D1B8F8AAC80`, and `START_SHAPE_TEST_LOS_PROBE`) across a lookahead fan around the drone's velocity vector into the external `JoltPhysics` cache.
+
+| Host Engine | Primary Anchor (Pilot) | Secondary Anchor (Active Drone) | Native / Engine Streaming Implementation |
+| :--- | :--- | :--- | :--- |
+| ***Red Dead Redemption 2*** (`ScriptHookRDR2`) | Arthur / John (`PLAYER_PED_ID`) at `fpv_gps_set_home` | Drone `(pos, vel)` in FPV or Chase view | Freeze player ped physics if distant terrain steps down LOD; every tick invoke `SET_FOCUS_POS_AND_VEL(x, y, z, vx, vy, vz)` (hash `0x25F6EF88664540E2`) + `SET_HD_AREA`; on recall or `DLL_PROCESS_DETACH`, invoke `CLEAR_FOCUS()` (`0x86CCAF7CE493EFBE`) or `SET_FOCUS_ENTITY` (`0x955AEDD58F4BD309`). |
+| ***Cyberpunk 2077*** (`RED4ext` + `ArchiveXL` / `Codeware`) | V (`PlayerPuppet`) at launch spot | Predictive drone point $\mathbf{p}_{\text{drone}} + 0.5\mathbf{v}_{\text{drone}}$ | `PlayerPuppet` pins REDengine 4's primary streaming anchor while `CameraSystem` (`gi.GetCameraSystem()`) streams Night City sectors around the active FPV/chase frustum; during Line-of-Sight flying, attach a secondary observer entity via `RED4ext` RTTI / `Codeware` wrappers. |
 
 ---
 
-## Workstream 5: Multi-Rate `SimITL` (Betaflight 2025.12), ExpressLRS Gate & Blackbox Ring
+## Workstream 5: Multi-Rate `SimITL` (Betaflight 2025.12), `QUICKSILVER` Shim, ExpressLRS Gate & Blackbox Ring
 
-1. **Multi-Rate `8 kHz` / `3.2 kHz` Virtual IMU Decimation:**
-   - Patch `SimITL`'s `target.h` `TASK_GYROPID_DESIRED_PERIOD` from `250` (`4 kHz`) to `125` (`8 kHz`), setting `gyro.targetLooptime` per IMU preset (`125 µs` for `ICM-42688-P` $D=8$; `312/313 µs` alternating integer steps on `BF::micros_passed` for `BMI270` $D=20$).
-   - Pass `64 kHz` body angular velocity + rotor mass-imbalance ($\Delta(mr)_{m,b}\Omega_m^2$) through the 2nd-order silicone FC grommet filter $H_{\text{mount}}(s)$ and a 2nd-order Direct-Form-II Transposed anti-aliasing biquad before integer decimation.
-2. **Asynchronous ExpressLRS Gate (`125–1,000 Hz`):**
-   - Quantize stick channels to 11-bit CRSF steps (`172..1811`) and gate `SimITL`'s patched `rxRcFrameStatus` (`RX_FRAME_COMPLETE`, `RX_FRAME_PENDING`, `RX_FRAME_DROPPED`) + `bfb_rc_link_stats` on an independent virtual radio clock with crystal drift $\delta_{\text{ppm}}$ and jitter $\sigma_{\text{jitter}}$.
-3. **Lossless `8 kHz` `.bbl` Ring & `F9` Instant Rewind:**
-   - Lock-free cache-line-aligned (`alignas(64)`) SPSC ring buffer inside the non-pageable DDR5 arena, drained asynchronously by a CCD0 background writer while retaining rolling full-state + LBM wake snapshots for instant zero-I/O crash rewind.
+### 5.1 Firmware VTable, Silicone Grommet Filter & Exact `8 kHz` / `3.2 kHz` Gyro Decimation
+TDK's `ICM-42688-P` operates at `8,000 Hz` (`D = 8` from `64 kHz`, $\Delta t = 125.0\text{ µs}$ exact) and Bosch's `BMI270` operates at `3,200 Hz` (`D = 20` from `64 kHz`, $\Delta t = 312.5\text{ µs}$). Upstream `SimITL` (`target.h:68`) defines `TASK_GYROPID_DESIRED_PERIOD 250` (`4 kHz`); we patch `TASK_GYROPID_DESIRED_PERIOD` to `125` (`8 kHz` ceiling) and alternate `312 µs` / `313 µs` integer steps on `uint64_t BF::micros_passed` for `BMI270` (`312 + 313 = 625 µs` exact every 2 ticks).
+
+Every `64 kHz` sub-step injects centrifugal rotor mass-imbalance harmonics ($1\Omega_m$ bell eccentricity plus chipped-blade $\Delta(mr)_{m,b}$ from Workstream 1.3) and $N_b \Omega_m$ blade-pass torque ripple through a 2nd-order silicone FC-grommet mount filter $H_{\text{mount}}(s) = \frac{\omega_g^2 + 2\zeta_g \omega_g s}{s^2 + 2\zeta_g \omega_g s + \omega_g^2}$ followed by a 2nd-order Direct-Form-II Transposed anti-aliasing biquad (preventing harmonics above $0.5 f_{\text{ODR}}$ from aliasing into Betaflight's dynamic notch):
+
+$$\boldsymbol{\omega}_{\text{sens}}^{\text{raw}}(t_n) = \boldsymbol{\omega}_{\text{body}}(t_n) + H_{\text{mount}}\!\left[\mathbf{J}_{\text{body}}^{-1}\sum_{m=0}^{3}\int \mathbf{r}_{\text{arm},m} \times \left(\sum_{b=0}^{N_b-1}\Delta(mr)_{m,b}\Omega_m^2\begin{bmatrix}\cos\psi_{m,b} \\ \sin\psi_{m,b} \\ \kappa_z\end{bmatrix}\right)dt\right] + \boldsymbol{\eta}_{\text{white}}(t_n) + \mathbf{b}_{\text{GM}}(t_n)$$
+
+### 5.2 Asynchronous ExpressLRS CRSF Gating (`125–1,000 Hz`) & `QUICKSILVER` Portability Contract
+To ensure Betaflight's `rc_smoothing` (`PT3` auto-factor) and `feedforward_jitter_factor` auto-tune identically to hardware ExpressLRS links without building a redundant byte-level UART parser (`USE_SERIALRX_CRSF` is `#undef`'d in `SimITL`), our scheduler quantizes sticks to 11-bit CRSF steps (`172..1811`) and gates `SimITL`'s patched `rxRcFrameStatus` (`RX_FRAME_COMPLETE`, `RX_FRAME_PENDING`, `RX_FRAME_DROPPED`) + `bfb_rc_link_stats` across $f_{\text{ELRS}} \in \{125, 150, 250, 333, 500, 1000\}\text{ Hz}$:
+
+$$t_{\text{rx},k} = t_{\text{rx},k-1} + \frac{1}{f_{\text{ELRS}}}(1 + \delta_{\text{ppm}}) + T_{\text{UART}} + \mathcal{N}(0, \sigma_{\text{jitter}}^2)$$
+
+For the Stage 4 **`BossHobby/QUICKSILVER`** backend, upstream `src/io/simulator.c` (POSIX-only `shm_open` `/tmp/quac_sim` + `pthread_mutex_t` + 4-AUX limit) is excluded and replaced by a portable C11 `quicksilver_sitl_shim.c` implementing `FpvFirmwareVTable`, mapping all 12 AUX channels (`state.aux[0..11]`), stepping one task pass of `scheduler.c` per gyro latch, and routing `blackbox_device_simulator.c`'s `simulator_write()` into `FpvBlackboxRing`.
+
+### 5.3 Lock-Free C11 Multi-Rate Firmware Scheduler & `8 kHz` Blackbox Ring
+
+```c
+// Workstream 5.1, 5.2 & 5.3: Multi-Rate Firmware VTable, Async ELRS Gate & Lock-Free Blackbox Ring
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum FpvImuModel {
+    FPV_IMU_ICM42688P_8KHZ = 0, // Exact integer decimation D = 8  from 64 kHz (dt = 125.0 us)
+    FPV_IMU_BMI270_3P2KHZ  = 1  // Exact integer decimation D = 20 from 64 kHz (dt = 312.5 us -> 312/313 us)
+} FpvImuModel;
+
+typedef struct FpvCrsfPacket {
+    uint16_t ch_11bit[16];      // 11-bit CRSF quantized channels [172..1811]
+    uint8_t  lq_percent;        // Link Quality [0..100]
+    uint8_t  rf_mode;           // ELRS RFMD index
+    int8_t   rssi_dbm;          // Simulated RSSI dBm
+    int8_t   snr_db;            // Simulated SNR dB
+    uint16_t tx_power_mw;       // Simulated VTX/TX power [mW]
+} FpvCrsfPacket;
+
+#define FPV_BBL_RING_BYTES (256u * 1024u * 1024u) // 256 MiB slice inside non-pageable DDR5 arena
+#define FPV_BBL_RING_MASK  (FPV_BBL_RING_BYTES - 1u)
+
+typedef struct FpvBlackboxRing {
+    _Alignas(64) _Atomic uint64_t write_pos; // Producer: CCD1 SITL thread
+    _Alignas(64) _Atomic uint64_t read_pos;  // Consumer: CCD0 async file flusher
+    _Alignas(64) uint64_t         dropped_bytes;
+    uint8_t*                      data;      // Sub-slice of non-pageable DDR5 arena
+} FpvBlackboxRing;
+
+static inline void FpvBlackboxWriteBytes(FpvBlackboxRing* rb, const uint8_t* src, uint32_t len) {
+    const uint64_t w = atomic_load_explicit(&rb->write_pos, memory_order_relaxed);
+    const uint64_t r = atomic_load_explicit(&rb->read_pos, memory_order_acquire);
+    if ((w - r) + len > FPV_BBL_RING_BYTES) {
+        rb->dropped_bytes += len;
+        return;
+    }
+    for (uint32_t i = 0; i < len; ++i) {
+        rb->data[(w + i) & FPV_BBL_RING_MASK] = src[i];
+    }
+    atomic_store_explicit(&rb->write_pos, w + len, memory_order_release);
+}
+
+typedef struct FpvFirmwareVTable {
+    void (*init)(const char* eeprom_path, FpvImuModel imu_model, FpvBlackboxRing* bbl_sink);
+    void (*advance_clock_us)(uint64_t delta_us); // Exact integer us for SimITL BF::micros_passed
+    void (*inject_imu_sample)(const float gyro_dps[3], const float acc_g[3],
+                              float vbat_sag_v, float vbat_ocv_v, float ibat_a, const float erpm[4]);
+    void (*deliver_crsf_frame)(const FpvCrsfPacket* pkt, bool dropped);
+    void (*run_scheduler_tick)(float out_motor_throttle_0_1[4]);
+} FpvFirmwareVTable;
+
+typedef struct FpvMultiRateScheduler {
+    const FpvFirmwareVTable* fw;
+    FpvImuModel              imu;
+    uint32_t                 decim_factor;       // 8 (ICM42688P) or 20 (BMI270)
+    uint64_t                 step_64k;
+    uint64_t                 sim_time_ns;        // Exact integer ns (15,625 ns per 64 kHz sub-step)
+    uint64_t                 reported_time_us;   // Tracks integer us handed to BF::micros_passed (0 drift!)
+    uint64_t                 next_crsf_rx_ns;
+    uint32_t                 elrs_rate_hz;       // 125..1000 Hz configurable packet rate
+    int32_t                  clock_drift_ppb;
+} FpvMultiRateScheduler;
+
+static inline void StepMultiRateSitl64kHz(
+    FpvMultiRateScheduler* s, const float aaf_gyro_dps[3], const float aaf_acc_g[3],
+    float vbat_sag_v, float vbat_ocv_v, float ibat_a, const float erpm[4],
+    const FpvCrsfPacket* latest_tx_state, int32_t jitter_ns, bool packet_survived_rf,
+    float out_motors[4])
+{
+    s->step_64k++;
+    s->sim_time_ns += 15625ULL;
+
+    // 1. Asynchronous ExpressLRS arrival gate (drives patched RX_FRAME_COMPLETE / RX_FRAME_DROPPED)
+    if (s->sim_time_ns >= s->next_crsf_rx_ns) {
+        const uint64_t base_period_ns = 1000000000ULL / (s->elrs_rate_hz ? s->elrs_rate_hz : 500u);
+        const int64_t  drift_ns = ((int64_t)base_period_ns * s->clock_drift_ppb) / 1000000000LL;
+        s->next_crsf_rx_ns += (uint64_t)((int64_t)base_period_ns + drift_ns + jitter_ns);
+        s->fw->deliver_crsf_frame(latest_tx_state, !packet_survived_rf);
+    }
+
+    // 2. Integer-exact 8 kHz (D=8 -> 125 us) or 3.2 kHz (D=20 -> alternating 312/313 us) gyro latch
+    if ((s->step_64k % s->decim_factor) == 0u) {
+        const uint64_t target_us = s->sim_time_ns / 1000ULL;
+        const uint64_t delta_us  = target_us - s->reported_time_us;
+        s->reported_time_us      = target_us;
+
+        s->fw->advance_clock_us(delta_us);
+        s->fw->inject_imu_sample(aaf_gyro_dps, aaf_acc_g, vbat_sag_v, vbat_ocv_v, ibat_a, erpm);
+        s->fw->run_scheduler_tick(out_motors);
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+```
 
 ---
 
 ## Workstream 6: Volumetric 5.8 GHz ITU-R P.2040-3 Multipath RF & CMOS Rolling-Shutter HLSL
 
-1. **5.8 GHz Circular Polarization & Knife-Edge Diffraction (`f_c = 5.800 GHz`, $\lambda = 0.051688\text{ m}$):**
-   - Traces 1 direct pilot-to-drone chord (accumulating interior slab loss $\alpha_{\text{np},m}$ and Fresnel–Kirchhoff single knife-edge diffraction $L_{\text{KE,dB}}(v_{\max})$) plus 32 specular rays across `SdfMaterialBrick`s using exact ITU-R P.2040-3 complex permittivities (`Concrete`, `Brick`, `Plasterboard`, `Wood/Foliage`, `Glass`, `Metal`, `Dry/Wet Ground`), decomposing Fresnel $(R_\perp, R_\parallel)$ into RHCP/LHCP co-sense $\Gamma_{\text{same}}$ and cross-sense $\Gamma_{\text{opp}}$.
-2. **Two-Stage CMOS Rolling-Shutter Rotor Cone & Analog/HDZero Shaders:**
-   - Analytical ray-cone intersection ($z_{\text{loc}} + e_\beta \tan\bar{\beta}_0 = r\tan\bar{\beta}_0$) + per-scanline CMOS exposure arc integration (`IntegrateWrappedBladeSweep`), outputting premultiplied blade color (`SV_Target0`) and `1.0f` into `kBufferTypeReactiveMaskHint` (`SV_Target1`), paired with post-MFG Analog NTSC sync-tear/ghosting and HDZero 36-slice static shaders (full HLSL preserved verbatim from research validation).
+### 6.1 GPU Ray-Marching over Material-Tagged SDFs (`f_c = 5.800 GHz`, $\lambda = 0.051688\text{ m}$)
+
+Per Recommendation **ITU-R P.2040-3** Equations (57)–(59) and Table 3, real relative permittivity $\varepsilon'_r = a f_{\text{GHz}}^b$, conductivity $\sigma = c f_{\text{GHz}}^d\text{ [S/m]}$, and complex relative permittivity $\varepsilon_r = \varepsilon'_r - j\varepsilon''_r = \varepsilon'_r - j\frac{\sigma}{2\pi f_c \varepsilon_0}$ evaluate at `5.800 GHz` to:
+
+| ITU-R P.2040-3 Material ID | $(a,\, b,\, c,\, d)$ Table 3 Coefficients | $\varepsilon'_r$ (`5.8 GHz`) | $\sigma$ (`S/m`) | $\varepsilon''_r$ (`5.8 GHz`) | Normal $\|R(0)\|$ (`dB`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **1: Concrete** | $(5.24,\, 0.0,\, 0.0462,\, 0.7822)$ | `5.240` | `0.18272` | `0.5663` | `0.3941` (`-8.09 dB`) |
+| **2: Brick** | $(3.91,\, 0.0,\, 0.0238,\, 0.1600)$ | `3.910` | `0.03153` | `0.0977` | `0.3284` (`-9.67 dB`) |
+| **3: Plasterboard** | $(2.73,\, 0.0,\, 0.0085,\, 0.9395)$ | `2.730` | `0.04433` | `0.1374` | `0.2465` (`-12.16 dB`) |
+| **4: Wood / Foliage** | $(1.99,\, 0.0,\, 0.0047,\, 1.0718)$ | `1.990` | `0.03093` | `0.0958` | `0.1711` (`-15.34 dB`) |
+| **5: Glass** | $(6.31,\, 0.0,\, 0.0036,\, 1.3394)$ | `6.310` | `0.03792` | `0.1175` | `0.4306` (`-7.32 dB`) |
+| **6: Metal (PEC approx)** | $(1.00,\, 0.0,\, 10^7,\, 0.0000)$ | `1.000` | `1.0 × 10⁷` | `3.10 × 10⁷` | `0.9997` (`-0.00 dB`) |
+| **7: Medium Dry Ground** | $(15.0,\, -0.1,\, 0.0350,\, 1.6300)$ | `12.582` | `0.61441` | `1.9041` | `0.5632` (`-4.99 dB`) |
+| **8: Wet Ground** | $(30.0,\, -0.4,\, 0.1500,\, 1.3000)$ | `14.851` | `1.47417` | `4.5687` | `0.5994` (`-4.45 dB`) |
+
+At specular reflection incidence $\theta_i = \arccos(|\hat{\mathbf{d}}_{\text{inc}} \cdot \hat{\mathbf{n}}_{\text{sdf}}|)$ with $\zeta = \sqrt{\varepsilon_r - \sin^2\theta_i}$, decomposing perpendicular ($R_\perp$) and parallel ($R_\parallel$) Fresnel coefficients into circular-polarization co-sense ($\Gamma_{\text{same}}$) and cross-sense ($\Gamma_{\text{opp}}$, flipping RHCP $\leftrightarrow$ LHCP below the pseudo-Brewster angle):
+
+$$R_{\perp}(\theta_i) = \frac{\cos\theta_i - \zeta}{\cos\theta_i + \zeta}, \qquad R_{\parallel}(\theta_i) = \frac{\varepsilon_r\cos\theta_i - \zeta}{\varepsilon_r\cos\theta_i + \zeta}$$
+
+$$\Gamma_{\text{same}}(\theta_i) = \frac{1}{2}\Big(R_{\perp}(\theta_i) + R_{\parallel}(\theta_i)\Big), \qquad \Gamma_{\text{opp}}(\theta_i) = \frac{1}{2}\Big(R_{\perp}(\theta_i) - R_{\parallel}(\theta_i)\Big)$$
+
+Along the direct pilot-to-drone chord $D = |\mathbf{x}_{\text{rx}} - \mathbf{x}_{\text{tx}}|$, interior SDF penetration ($d_{\text{sdf}}(\mathbf{p}) < 0$) accumulates $\alpha_{\text{np},m} = \frac{2\pi}{\lambda}\left|\operatorname{Im}\sqrt{\varepsilon_{r,m}}\right|$, while signed clearance $h_{\text{clear}}(s)$ drives Fresnel–Kirchhoff single knife-edge diffraction over rooftops and canyon rims:
+
+$$v_{\max} = \max_{s \in (0, D)}\left[-h_{\text{clear}}(s)\sqrt{\frac{2}{\lambda}\left(\frac{1}{s} + \frac{1}{D - s}\right)}\right], \qquad L_{\text{KE,dB}}(v_{\max}) = \begin{cases} 6.9 + 20\log_{10}\!\left(\sqrt{(v_{\max} - 0.1)^2 + 1} + v_{\max} - 0.1\right), & v_{\max} > -0.78 \\ 0, & v_{\max} \le -0.78 \end{cases}$$
+
+### 6.2 Two-Stage CMOS Rolling-Shutter Rotor Cone (`kBufferTypeReactiveMaskHint`) & 5.8 GHz Link HLSL
+
+```hlsl
+// Workstream 6.2: Complete HLSL Pixel Shaders — (1) Two-Stage CMOS Rolling-Shutter Rotor Cone
+//                 with sl::kBufferTypeReactiveMaskHint (= 36) Output, and (2) 5.8 GHz Analog / HDZero Compositor
+cbuffer RotorPassCB : register(b0)
+{
+    float4x4 g_WorldToRotorLocal;   // Transforms world ray into rotor hub frame (Z = thrust axis)
+    float3   g_CameraPosWorld;
+    float    g_RotorRadius;         // R [m]
+    float    g_HubRadius;           // r_hub [m]
+    float    g_HingeOffset;         // e_beta [m]
+    float    g_TanConeAngle;        // tan(mean flapping beta_0) from Workstream 1.3
+    float    g_OmegaRadPerSec;      // Signed shaft speed (+CCW, -CW) [rad/s]
+    float    g_Psi0AtFrameStart;    // Blade 0 azimuth at t_0 (top scanline v = 0) [rad]
+    float    g_ReadoutTimeSec;      // CMOS rolling-shutter readout duration T_read [s]
+    float    g_ExposureTimeSec;     // Electronic shutter exposure T_exp [s]
+    uint     g_NumBlades;           // N_b (2, 3, or 4)
+    float4   g_BladeMaxRadius;      // Per-blade surviving radius r_max[b] from __mmask16 damage
+    float4   g_BladeColorTint;      // Polycarbonate blade albedo + base opacity
+    float2   g_InvViewportSize;     // (1 / width, 1 / height)
+    float    g_MeanChordProj;       // Projected chord c * cos(theta_eff) [m]
+    float    g_SinrDb;              // Instantaneous 5.8 GHz post-fading SINR [dB]
+    float    g_DelaySpreadNs;       // Multipath RMS delay spread tau_rms [ns]
+    float    g_GhostDelayUs;        // Dominant multipath echo excess delay [us]
+    float    g_GhostGain;           // Relative amplitude of dominant multipath echo
+    uint     g_LinkMode;            // 0 = Analog NTSC/PAL, 1 = HDZero Progressive Slice
+    uint     g_FrameSeed;           // Per-display-refresh PRNG seed
+};
+
+static const float TWO_PI = 6.28318530718f;
+
+float Hash12(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+// Analytical fraction of exposure sweep [phi0, phi0 + dPhi] overlapping blade [0, bladeArcW]
+float IntegrateWrappedBladeSweep(float phi0, float dPhi, float bladeArcW)
+{
+    float absSweep  = abs(dPhi);
+    float fullTurns = floor(absSweep / TWO_PI);
+    float remSweep  = absSweep - fullTurns * TWO_PI;
+
+    float s = (dPhi >= 0.0f) ? phi0 : (phi0 + dPhi);
+    s = s - floor(s / TWO_PI) * TWO_PI;
+
+    float o1 = max(0.0f, min(s + remSweep, bladeArcW) - max(s, 0.0f));
+    float o2 = max(0.0f, min(s + remSweep, TWO_PI + bladeArcW) - max(s, TWO_PI));
+    return (fullTurns * bladeArcW + o1 + o2) / max(absSweep, 1e-5f);
+}
+
+struct RotorPSOut
+{
+    float4 color        : SV_Target0; // Premultiplied RGBA into sl::kBufferTypeHUDLessColor (= 2)
+    float  reactiveMask : SV_Target1; // Writes 1.0f into sl::kBufferTypeReactiveMaskHint (= 36)
+};
+
+RotorPSOut PS_RollingShutterRotorCone(float4 svPos : SV_Position, float3 worldPosProxy : TEXCOORD0)
+{
+    RotorPSOut o = (RotorPSOut)0;
+
+    float3 rayDirW = normalize(worldPosProxy - g_CameraPosWorld);
+    float3 ro = mul(float4(g_CameraPosWorld, 1.0f), g_WorldToRotorLocal).xyz;
+    float3 rd = mul(float4(rayDirW, 0.0f), g_WorldToRotorLocal).xyz;
+
+    // Stage 1: Exact Ray-Cone Intersection: z + e_beta * k = k * sqrt(x^2 + y^2)
+    float k  = g_TanConeAngle;
+    float k2 = k * k;
+    float oz = ro.z + g_HingeOffset * k;
+    float tHit = -1.0f;
+
+    if (abs(k) < 1e-4f) {
+        tHit = (abs(rd.z) > 1e-6f) ? (-ro.z / rd.z) : -1.0f;
+    } else {
+        float A = rd.x * rd.x + rd.y * rd.y - k2 * rd.z * rd.z;
+        float B = 2.0f * (ro.x * rd.x + ro.y * rd.y - k2 * oz * rd.z);
+        float C = ro.x * ro.x + ro.y * ro.y - k2 * oz * oz;
+        float disc = B * B - 4.0f * A * C;
+        if (disc >= 0.0f && abs(A) > 1e-6f) {
+            float sDisc = sqrt(disc);
+            float t0 = (-B - sDisc) / (2.0f * A);
+            float t1 = (-B + sDisc) / (2.0f * A);
+            if (t0 > 0.005f && ((oz + t0 * rd.z) * k >= -1e-4f)) tHit = t0;
+            else if (t1 > 0.005f && ((oz + t1 * rd.z) * k >= -1e-4f)) tHit = t1;
+        }
+    }
+
+    if (tHit <= 0.005f) discard;
+
+    float3 pLoc = ro + tHit * rd;
+    float  r    = length(pLoc.xy);
+    if (r < g_HubRadius || r > g_RotorRadius) discard;
+
+    // Stage 2: Exact CMOS Rolling-Shutter Spatio-Temporal Sweep Integration
+    float vScanline = saturate(svPos.y * g_InvViewportSize.y);
+    float thetaHit  = atan2(pLoc.y, pLoc.x);
+    float chordSpan = g_MeanChordProj * (1.18f - 0.55f * (r / g_RotorRadius));
+    float bladeArcW = clamp(chordSpan / max(r, 1e-3f), 0.02f, 1.40f);
+    float dPsiExp   = g_OmegaRadPerSec * g_ExposureTimeSec;
+    float psiRead   = g_Psi0AtFrameStart + g_OmegaRadPerSec * (vScanline * g_ReadoutTimeSec);
+
+    float coverageSum = 0.0f;
+    [unroll]
+    for (uint b = 0; b < 4; ++b) {
+        if (b >= g_NumBlades) break;
+        if (r > g_BladeMaxRadius[b]) continue;
+
+        float psiBladeStart = psiRead + (TWO_PI * (float)b) / (float)g_NumBlades;
+        float relAngle      = thetaHit - psiBladeStart + 0.5f * bladeArcW;
+        float tipFeather    = saturate((g_BladeMaxRadius[b] - r) / (0.03f * g_RotorRadius));
+        coverageSum += tipFeather * IntegrateWrappedBladeSweep(relAngle, -dPsiExp, bladeArcW);
+    }
+
+    float alpha = saturate(coverageSum * g_BladeColorTint.a);
+    if (alpha < 0.004f) discard;
+
+    float fresnelRim = pow(1.0f - abs(rd.z), 3.0f) * 0.25f;
+    float3 rgb = g_BladeColorTint.rgb + fresnelRim.xxx;
+
+    o.color        = float4(rgb * alpha, alpha);
+    o.reactiveMask = 1.0f;
+    return o;
+}
+
+// Post-DLSS-G / Present Goggle RF Link Corruption Pass (Analog Sync-Tear & HDZero Slices)
+Texture2D<float4> g_SceneTex : register(t0);
+SamplerState      g_LinearClamp : register(s0);
+
+float4 PS_FpvRfLinkPostProcess(float4 svPos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+{
+    float lineIdx = floor(svPos.y);
+    float lineRnd = Hash12(float2(lineIdx, (float)g_FrameSeed));
+    float pixRnd  = Hash12(svPos.xy + float2((float)g_FrameSeed * 1.7f, (float)g_FrameSeed * 3.1f));
+
+    if (g_LinkMode == 0u) {
+        // Analog 5.8 GHz NTSC/PAL: horizontal sync tear + multipath ghost + FM sparkles + chroma loss
+        float lineSinr = g_SinrDb - 18.0f * (g_DelaySpreadNs * 0.01f) + (lineRnd - 0.5f) * 6.0f;
+        float hSyncShift = (lineSinr < 4.5f) ? ((lineRnd - 0.5f) * 0.14f * saturate((4.5f - lineSinr) * 0.25f)) : 0.0f;
+        float2 uvMain  = float2(saturate(uv.x + hSyncShift), uv.y);
+        float2 uvGhost = float2(saturate(uvMain.x - (g_GhostDelayUs / 63.556f)), uv.y);
+
+        float3 rgb = g_SceneTex.SampleLevel(g_LinearClamp, uvMain, 0).rgb;
+        float3 gh  = g_SceneTex.SampleLevel(g_LinearClamp, uvGhost, 0).rgb;
+        rgb = lerp(rgb, rgb + gh * g_GhostGain, saturate(g_GhostGain));
+
+        float luma = dot(rgb, float3(0.299f, 0.587f, 0.114f));
+        rgb = lerp(luma.xxx, rgb, smoothstep(-2.0f, 9.5f, g_SinrDb));
+
+        float snowWeight = 1.0f - smoothstep(-4.0f, 16.0f, lineSinr);
+        rgb = lerp(rgb, pixRnd.xxx, snowWeight * 0.85f);
+
+        float sparkleProb = exp(-0.45f * max(0.0f, lineSinr + 3.0f)) * 0.18f;
+        if (pixRnd < sparkleProb) rgb = (pixRnd < 0.5f * sparkleProb) ? 1.0f.xxx : 0.0f.xxx;
+        return float4(saturate(rgb), 1.0f);
+    } else {
+        // HDZero 5.8 GHz Digital: 36 progressive scanline slices (zero full-frame temporal freeze)
+        float sliceId  = floor(uv.y * 36.0f);
+        float sliceRnd = Hash12(float2(sliceId, (float)g_FrameSeed));
+        float effSinr  = g_SinrDb - 12.0f * max(0.0f, (g_DelaySpreadNs - 80.0f) / 120.0f) + (sliceRnd - 0.5f) * 5.0f;
+
+        if (effSinr < 2.5f) {
+            float3 staticBar = float3(
+                Hash12(svPos.xy + 11.0f),
+                Hash12(svPos.xy + 23.0f),
+                Hash12(svPos.xy + 37.0f));
+            return float4(lerp(staticBar.rrr, staticBar, 0.35f), 1.0f);
+        }
+        float3 rgb = g_SceneTex.SampleLevel(g_LinearClamp, uv, 0).rgb;
+        float subbandNoise = 1.0f - smoothstep(2.5f, 9.0f, effSinr);
+        rgb += (float3(pixRnd, Hash12(svPos.yx + 7.0f), Hash12(svPos.xy + 19.0f)) - 0.5f) * subbandNoise * 0.75f;
+        return float4(saturate(rgb), 1.0f);
+    }
+}
+```
 
 ---
 

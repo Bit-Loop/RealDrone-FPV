@@ -75,6 +75,7 @@ clone_ref() {
   fi
 }
 
+clone_ref https://github.com/ItzBloxy/CyberCraft.git    references/CyberCraft
 clone_ref https://github.com/bwcon/cp2077-fpv.git      references/cp2077-fpv
 clone_ref https://github.com/bwcon/gtave-fpv.git       references/gtave-fpv
 clone_ref https://github.com/hammerill/gtaiv-fpv.git   references/gtaiv-fpv
