@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.sln text eol=crlf
+*.vcxproj text eol=crlf
+
+# GitHub Linguist overrides so third-party headers or docs don't skew repo language bar
+docs/** linguist-documentation
+scripts/** linguist-Language=Shell

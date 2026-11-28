@@ -1,0 +1,42 @@
+[submodule "third_party/libfpv"]
+	path = third_party/libfpv
+	url = https://github.com/hammerill/libfpv.git
+[submodule "third_party/quicksilver"]
+	path = third_party/quicksilver
+	url = https://github.com/BossHobby/QUICKSILVER.git
+[submodule "third_party/ExpressLRS"]
+	path = third_party/ExpressLRS
+	url = https://github.com/ExpressLRS/ExpressLRS.git
+[submodule "third_party/JoltPhysics"]
+	path = third_party/JoltPhysics
+	url = https://github.com/jrouwe/JoltPhysics.git
+[submodule "third_party/openvdb"]
+	path = third_party/openvdb
+	url = https://github.com/AcademySoftwareFoundation/openvdb.git
+[submodule "third_party/warp"]
+	path = third_party/warp
+	url = https://github.com/NVIDIA/warp.git
+[submodule "third_party/Streamline"]
+	path = third_party/Streamline
+	url = https://github.com/NVIDIA-RTX/Streamline.git
+[submodule "third_party/hidapi"]
+	path = third_party/hidapi
+	url = https://github.com/libusb/hidapi.git
+[submodule "third_party/PropDBTools"]
+	path = third_party/PropDBTools
+	url = https://github.com/ramcdona/PropDBTools.git
+[submodule "third_party/NeuralFoil"]
+	path = third_party/NeuralFoil
+	url = https://github.com/peterdsharpe/NeuralFoil.git
+[submodule "third_party/RED4ext.SDK"]
+	path = third_party/RED4ext.SDK
+	url = https://github.com/wopss/RED4ext.SDK.git
+[submodule "third_party/cp2077-archive-xl"]
+	path = third_party/cp2077-archive-xl
+	url = https://github.com/psiberx/cp2077-archive-xl.git
+[submodule "third_party/cp2077-codeware"]
+	path = third_party/cp2077-codeware
+	url = https://github.com/psiberx/cp2077-codeware.git
+[submodule "third_party/ScriptHookRDR2-SDK"]
+	path = third_party/ScriptHookRDR2-SDK
+	url = https://github.com/Evasion3356/ScriptHookRDR2-SDK.git

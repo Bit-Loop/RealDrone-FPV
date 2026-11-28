@@ -1,0 +1,73 @@
+# ==============================================================================
+# RealDrone-FPV (libfpv-hetero) — Git Ignore Rules
+# ==============================================================================
+
+# Build directories & CMake / Ninja / MSVC / CUDA artifacts
+build/
+build-*/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+.ninja_deps
+.ninja_log
+
+# Compiled binaries, libraries, CUDA fatbins, and symbols
+*.o
+*.obj
+*.lo
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.asi
+*.dylib
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.cubin
+*.fatbin
+*.ptx
+*.ii
+*.cudafe1.*
+*.module_id
+
+# Downloaded raw aerodynamic archives & unpacked wind-tunnel / airfoil tables
+# (Fetched reproducibly via ./scripts/bootstrap_all.sh; checksums in data/SHA256SUMS.manifest)
+data/_archives/
+data/uiuc_propdb/*
+!data/uiuc_propdb/.gitkeep
+data/uiuc_airfoils/*
+!data/uiuc_airfoils/.gitkeep
+data/generated_luts/
+
+# Reference game-port clones & binary releases (local study only, untracked)
+references/*
+!references/README.md
+
+# Telemetry, Blackbox (.bbl), and crash dumps
+*.bbl
+*.bfl
+*.BBL
+*.dmp
+*.mdmp
+logs/
+
+# Python / uv virtual environments (for NeuralFoil / LUT tooling)
+.venv/
+__pycache__/
+*.pyc
+
+# Editor / OS metadata
+.vscode/
+.idea/
+.clangd/
+.cache/
+*.swp
+*~
+.DS_Store
+Thumbs.db
