@@ -29,7 +29,8 @@ inline constexpr float kLbmCsSq           = 1.0f / 3.0f;
 inline constexpr float kLbmInvCsSq        = 3.0f;
 inline constexpr float kLbmSqrt3          = 1.7320508075688772f;
 inline constexpr float kLbmSmagorinskyCs  = 0.14f;
-inline constexpr float kLbmMaxLatSpeed    = 0.45f;  // Emergency safety clamp (normal flight <= 0.23)
+inline constexpr float kLbmMaxLatSpeed    = 0.228f; // Strict subsonic cap: Ma_lat <= 0.395 <= 0.40 (45.6 m/s inner)
+inline constexpr float kLbmMaxLatForce    = 0.08f;  // Per-cell single-step impulse cap (~9.8 N/voxel inner)
 inline constexpr float kLbmMinDeltaRho    = -0.25f;
 inline constexpr float kLbmMaxDeltaRho    =  0.35f;
 
@@ -53,7 +54,7 @@ inline constexpr uint32_t kOuter256Substeps = kInnerGridHz / kOuterHighDomainHz;
 // Open-addressing SdfBrickHashSlot table capacity (32,768 slots * 16 B = 512 KiB/bank, load <= 0.50)
 inline constexpr uint32_t kBrickHashCapacity = 32768u;
 inline constexpr uint32_t kBrickHashMask     = kBrickHashCapacity - 1u;
-inline constexpr uint32_t kMaxBrickHashProbe = 32u;
+inline constexpr uint32_t kMaxBrickHashProbe = 64u;
 
 // Inner cell flags (uint8_t[64^3] = 0.25 MiB inside the 12 MiB L2-pinned region)
 inline constexpr uint8_t kCellFlagFluid    = 0x00u;
@@ -341,22 +342,52 @@ __device__ __forceinline__ SdfSampleResult SampleSdfTrilinear(
         const int nz = lz + (fz >= 0.5f ? 1 : 0);
         nearest_mat = brk.itu_mat_id[SdfBrickVoxelOffset(nx, ny, nz)];
         if (nearest_mat == 0u) {
-            // Pick solid corner's material if nearest voxel is air right on the zero-crossing
-            const uint8_t m0 = brk.itu_mat_id[SdfBrickVoxelOffset(lx, ly, lz)];
-            if (m0 != 0u) nearest_mat = m0;
+            // Pick the deepest solid corner's material if nearest voxel is air right on the zero-crossing
+            float best_d = 1e9f;
+            const float ds[8] = {d000, d100, d010, d110, d001, d101, d011, d111};
+            const uint8_t ms[8] = {
+                brk.itu_mat_id[SdfBrickVoxelOffset(lx,     ly,     lz    )],
+                brk.itu_mat_id[SdfBrickVoxelOffset(lx + 1, ly,     lz    )],
+                brk.itu_mat_id[SdfBrickVoxelOffset(lx,     ly + 1, lz    )],
+                brk.itu_mat_id[SdfBrickVoxelOffset(lx + 1, ly + 1, lz    )],
+                brk.itu_mat_id[SdfBrickVoxelOffset(lx,     ly,     lz + 1)],
+                brk.itu_mat_id[SdfBrickVoxelOffset(lx + 1, ly,     lz + 1)],
+                brk.itu_mat_id[SdfBrickVoxelOffset(lx,     ly + 1, lz + 1)],
+                brk.itu_mat_id[SdfBrickVoxelOffset(lx + 1, ly + 1, lz + 1)]
+            };
+            FPV_CUDA_UNROLL
+            for (int ci = 0; ci < 8; ++ci) {
+                if (ms[ci] != 0u && ds[ci] < best_d) {
+                    best_d = ds[ci];
+                    nearest_mat = ms[ci];
+                }
+            }
         }
     } else {
         bool any_in = false;
         bool b_in = false;
         uint8_t m = 0u;
-        d000 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0,     y0,     z0,     &m, &b_in); any_in |= b_in; if (m && !nearest_mat) nearest_mat = m;
-        d100 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0 + 1, y0,     z0,     &m, &b_in); any_in |= b_in; if (m && !nearest_mat) nearest_mat = m;
-        d010 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0,     y0 + 1, z0,     &m, &b_in); any_in |= b_in; if (m && !nearest_mat) nearest_mat = m;
-        d110 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0 + 1, y0 + 1, z0,     &m, &b_in); any_in |= b_in; if (m && !nearest_mat) nearest_mat = m;
-        d001 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0,     y0,     z0 + 1, &m, &b_in); any_in |= b_in; if (m && !nearest_mat) nearest_mat = m;
-        d101 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0 + 1, y0,     z0 + 1, &m, &b_in); any_in |= b_in; if (m && !nearest_mat) nearest_mat = m;
-        d011 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0,     y0 + 1, z0 + 1, &m, &b_in); any_in |= b_in; if (m && !nearest_mat) nearest_mat = m;
-        d111 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0 + 1, y0 + 1, z0 + 1, &m, &b_in); any_in |= b_in; if (m && !nearest_mat) nearest_mat = m;
+        float best_d = 1e9f;
+        const int near_ix = (fx >= 0.5f ? 1 : 0);
+        const int near_iy = (fy >= 0.5f ? 1 : 0);
+        const int near_iz = (fz >= 0.5f ? 1 : 0);
+        auto track_mat = [&](int cx, int cy, int cz, float d_val, uint8_t mat_val) {
+            if (cx == near_ix && cy == near_iy && cz == near_iz && mat_val != 0u) {
+                nearest_mat = mat_val;
+                best_d = -1e9f;
+            } else if (mat_val != 0u && d_val < best_d) {
+                best_d = d_val;
+                nearest_mat = mat_val;
+            }
+        };
+        d000 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0,     y0,     z0,     &m, &b_in); any_in |= b_in; track_mat(0, 0, 0, d000, m);
+        d100 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0 + 1, y0,     z0,     &m, &b_in); any_in |= b_in; track_mat(1, 0, 0, d100, m);
+        d010 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0,     y0 + 1, z0,     &m, &b_in); any_in |= b_in; track_mat(0, 1, 0, d010, m);
+        d110 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0 + 1, y0 + 1, z0,     &m, &b_in); any_in |= b_in; track_mat(1, 1, 0, d110, m);
+        d001 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0,     y0,     z0 + 1, &m, &b_in); any_in |= b_in; track_mat(0, 0, 1, d001, m);
+        d101 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0 + 1, y0,     z0 + 1, &m, &b_in); any_in |= b_in; track_mat(1, 0, 1, d101, m);
+        d011 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0,     y0 + 1, z0 + 1, &m, &b_in); any_in |= b_in; track_mat(0, 1, 1, d011, m);
+        d111 = FetchSdfAtVoxelCenter(bricks, hash_table, hash_mask, voxel_size_m, x0 + 1, y0 + 1, z0 + 1, &m, &b_in); any_in |= b_in; track_mat(1, 1, 1, d111, m);
         if (!any_in) return out;
         out.in_brick = true;
     }
@@ -449,13 +480,31 @@ FPV_CUDA_UNROLL
     float uy = (my + 0.5f * fy_lat) * inv_rho;
     float uz = (mz + 0.5f * fz_lat) * inv_rho;
 
-    // Subsonic emergency limiter (untouched in normal <= 45 m/s flight where |u_lat| <= 0.225)
+    // Subsonic emergency limiter (strictly enforces Ma_lat <= 0.395 <= 0.40 even under 3D reversals)
+    constexpr float kMaxU2 = kLbmMaxLatSpeed * kLbmMaxLatSpeed;
     const float u_sq = ux * ux + uy * uy + uz * uz;
-    if (u_sq > kLbmMaxLatSpeed * kLbmMaxLatSpeed) {
-        const float scale = kLbmMaxLatSpeed * rsqrtf(u_sq);
-        ux *= scale;
-        uy *= scale;
-        uz *= scale;
+    if (!(u_sq <= kMaxU2)) {
+        if (u_sq > kMaxU2 && u_sq < 1.0e30f) {
+            const float inv_u = rsqrtf(u_sq);
+            const float scale = kLbmMaxLatSpeed * inv_u;
+            ux *= scale;
+            uy *= scale;
+            uz *= scale;
+            // Remove only the parallel accelerating component of F_lat; preserve full braking/reversal force!
+            const float inv_max = 1.0f / kLbmMaxLatSpeed;
+            const float nx = ux * inv_max;
+            const float ny = uy * inv_max;
+            const float nz = uz * inv_max;
+            const float f_par = fx_lat * nx + fy_lat * ny + fz_lat * nz;
+            if (f_par > 0.0f) {
+                fx_lat -= f_par * nx;
+                fy_lat -= f_par * ny;
+                fz_lat -= f_par * nz;
+            }
+        } else {
+            ux = 0.0f; uy = 0.0f; uz = 0.0f;
+            fx_lat = 0.0f; fy_lat = 0.0f; fz_lat = 0.0f;
+        }
     }
 
     // 2. Non-equilibrium 2nd-order momentum flux tensor Pi^{neq} (with Guo forcing correction).
@@ -674,10 +723,17 @@ __host__ __device__ __forceinline__ void RescaleCoarseToFineFilippovaHanel(
     const float c_lat_f = dx_f / dt_f;
     const float vel_scale = c_lat_c / c_lat_f; // (dx_c/dx_f) / (dt_c/dt_f) = r_x / r_t
 
-    const float drho_f = drho_c * vel_scale * vel_scale;
-    const float ux_f   = ux_c * vel_scale;
-    const float uy_f   = uy_c * vel_scale;
-    const float uz_f   = uz_c * vel_scale;
+    const float drho_f = fminf(fmaxf(drho_c * vel_scale * vel_scale, kLbmMinDeltaRho), kLbmMaxDeltaRho);
+    float ux_f   = ux_c * vel_scale;
+    float uy_f   = uy_c * vel_scale;
+    float uz_f   = uz_c * vel_scale;
+    const float u_f_sq = ux_f * ux_f + uy_f * uy_f + uz_f * uz_f;
+    if (u_f_sq > kLbmMaxLatSpeed * kLbmMaxLatSpeed) {
+        const float sc = kLbmMaxLatSpeed * rsqrtf(u_f_sq);
+        ux_f *= sc;
+        uy_f *= sc;
+        uz_f *= sc;
+    }
 
     float feq_c[19];
     float feq_f[19];
@@ -709,9 +765,6 @@ __device__ __forceinline__ void EsotericPullFusedStep(
     SolidPredicate is_solid,
     float fx_lat, float fy_lat, float fz_lat,
     float tau0,
-    bool apply_sponge,
-    float sponge_blend,
-    float sponge_ux, float sponge_uy, float sponge_uz,
     float& out_drho, float& out_ux, float& out_uy, float& out_uz) noexcept
 {
     constexpr uint32_t kMask = N - 1u;
@@ -770,7 +823,7 @@ __device__ __forceinline__ void EsotericPullFusedStep(
     load_pair(15u, ip15, 0,  1,  1, s, d); drho += s; my += d; mz += d; Myy += s; Mzz += s; Myz += s;
     load_pair(17u, ip17, 0,  1, -1, s, d); drho += s; my += d; mz -= d; Myy += s; Mzz += s; Myz -= s;
 
-    // 2. Macroscopic velocity (with Guo +0.5*F) & subsonic safety guard
+    // 2. Macroscopic velocity (with Guo +0.5*F) & strict subsonic safety guard (Ma_lat <= 0.395 <= 0.40)
     drho = fminf(fmaxf(drho, kLbmMinDeltaRho), kLbmMaxDeltaRho);
     const float rho = 1.0f + drho;
     const float inv_rho = 1.0f / rho;
@@ -778,10 +831,27 @@ __device__ __forceinline__ void EsotericPullFusedStep(
     float uy = (my + 0.5f * fy_lat) * inv_rho;
     float uz = (mz + 0.5f * fz_lat) * inv_rho;
 
+    constexpr float kMaxU2 = kLbmMaxLatSpeed * kLbmMaxLatSpeed;
     const float u_sq = ux * ux + uy * uy + uz * uz;
-    if (u_sq > kLbmMaxLatSpeed * kLbmMaxLatSpeed) {
-        const float sc = kLbmMaxLatSpeed * rsqrtf(u_sq);
-        ux *= sc; uy *= sc; uz *= sc;
+    if (!(u_sq <= kMaxU2)) {
+        if (u_sq > kMaxU2 && u_sq < 1.0e30f) {
+            const float sc = kLbmMaxLatSpeed * rsqrtf(u_sq);
+            ux *= sc; uy *= sc; uz *= sc;
+            // Remove only parallel accelerating force while preserving full opposing/reversal thrust!
+            const float inv_max = 1.0f / kLbmMaxLatSpeed;
+            const float nx = ux * inv_max;
+            const float ny = uy * inv_max;
+            const float nz = uz * inv_max;
+            const float f_par = fx_lat * nx + fy_lat * ny + fz_lat * nz;
+            if (f_par > 0.0f) {
+                fx_lat -= f_par * nx;
+                fy_lat -= f_par * ny;
+                fz_lat -= f_par * nz;
+            }
+        } else {
+            ux = 0.0f; uy = 0.0f; uz = 0.0f;
+            fx_lat = 0.0f; fy_lat = 0.0f; fz_lat = 0.0f;
+        }
     }
 
     // 3. Exact non-equilibrium stress tensor from raw 2nd moments:
@@ -812,28 +882,16 @@ __device__ __forceinline__ void EsotericPullFusedStep(
     const float u2       = 1.5f * (ux * ux + uy * uy + uz * uz);
     const float u_dot_f  = ux * fx_lat + uy * fy_lat + uz * fz_lat;
     const float base_even = drho - rho * u2 - 1.5f * u_dot_f;
-    const float sp_u2    = apply_sponge ? (1.5f * (sponge_ux * sponge_ux + sponge_uy * sponge_uy + sponge_uz * sponge_uz)) : 0.0f;
 
     // 5. Stream post-collision rest + 9 antipodal pairs directly into Esoteric Pull slots!
-    float f0 = (1.0f / 3.0f) * base_even;
-    if (apply_sponge) {
-        const float f0_sp = (1.0f / 3.0f) * (-sp_u2);
-        f0 += sponge_blend * (f0_sp - f0);
-    }
-    ddf[idx] = FloatToFP16S(f0);
+    ddf[idx] = FloatToFP16S((1.0f / 3.0f) * base_even);
 
-    auto store_pair = [&](uint32_t q, uint32_t idx_p, float w, float cu, float cf, float cc_dev, float sp_cu) {
+    auto store_pair = [&](uint32_t q, uint32_t idx_p, float w, float cu, float cf, float cc_dev) {
         const uint32_t q_bar = q + 1u;
         const float even_p = base_even + rho * 4.5f * cu * cu + cc_dev + 4.5f * cu * cf;
         const float odd_p  = rho * 3.0f * cu + 1.5f * cf;
-        float fq  = w * (even_p + odd_p);
-        float fqb = w * (even_p - odd_p);
-        if (apply_sponge) {
-            const float sp_e = 4.5f * sp_cu * sp_cu - sp_u2;
-            const float sp_o = 3.0f * sp_cu;
-            fq  += sponge_blend * (w * (sp_e + sp_o) - fq);
-            fqb += sponge_blend * (w * (sp_e - sp_o) - fqb);
-        }
+        const float fq  = w * (even_p + odd_p);
+        const float fqb = w * (even_p - odd_p);
         const uint32_t s_out_qbar = even ? q     : q_bar;
         const uint32_t s_out_q    = even ? q_bar : q;
         ddf[static_cast<size_t>(s_out_qbar) * kN3 + idx]   = FloatToFP16S(fqb);
@@ -842,15 +900,15 @@ __device__ __forceinline__ void EsotericPullFusedStep(
 
     constexpr float wF = 1.0f / 18.0f;
     constexpr float wE = 1.0f / 36.0f;
-    store_pair(1u,  ip1,  wF,  ux,       fx_lat,          Dxx,                  sponge_ux);
-    store_pair(3u,  ip3,  wF,  uy,       fy_lat,          Dyy,                  sponge_uy);
-    store_pair(5u,  ip5,  wF,  uz,       fz_lat,          Dzz,                  sponge_uz);
-    store_pair(7u,  ip7,  wE,  ux + uy,  fx_lat + fy_lat, Dxx + Dyy + Dxy,      sponge_ux + sponge_uy);
-    store_pair(9u,  ip9,  wE,  ux - uy,  fx_lat - fy_lat, Dxx + Dyy - Dxy,      sponge_ux - sponge_uy);
-    store_pair(11u, ip11, wE,  ux + uz,  fx_lat + fz_lat, Dxx + Dzz + Dxz,      sponge_ux + sponge_uz);
-    store_pair(13u, ip13, wE,  ux - uz,  fx_lat - fz_lat, Dxx + Dzz - Dxz,      sponge_ux - sponge_uz);
-    store_pair(15u, ip15, wE,  uy + uz,  fy_lat + fz_lat, Dyy + Dzz + Dyz,      sponge_uy + sponge_uz);
-    store_pair(17u, ip17, wE,  uy - uz,  fy_lat - fz_lat, Dyy + Dzz - Dyz,      sponge_uy - sponge_uz);
+    store_pair(1u,  ip1,  wF,  ux,       fx_lat,          Dxx);
+    store_pair(3u,  ip3,  wF,  uy,       fy_lat,          Dyy);
+    store_pair(5u,  ip5,  wF,  uz,       fz_lat,          Dzz);
+    store_pair(7u,  ip7,  wE,  ux + uy,  fx_lat + fy_lat, Dxx + Dyy + Dxy);
+    store_pair(9u,  ip9,  wE,  ux - uy,  fx_lat - fy_lat, Dxx + Dyy - Dxy);
+    store_pair(11u, ip11, wE,  ux + uz,  fx_lat + fz_lat, Dxx + Dzz + Dxz);
+    store_pair(13u, ip13, wE,  ux - uz,  fx_lat - fz_lat, Dxx + Dzz - Dxz);
+    store_pair(15u, ip15, wE,  uy + uz,  fy_lat + fz_lat, Dyy + Dzz + Dyz);
+    store_pair(17u, ip17, wE,  uy - uz,  fy_lat - fz_lat, Dyy + Dzz - Dyz);
 
     out_drho = drho;
     out_ux   = ux;

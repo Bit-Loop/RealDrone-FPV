@@ -43,6 +43,22 @@ __device__ __forceinline__ void AtomicSetByteBit(uint8_t* flags, uint32_t idx, u
     atomicOr(word_ptr, static_cast<uint32_t>(bit_mask) << shift);
 }
 
+__device__ __forceinline__ void ClampLatWind(
+    Vec3f wind_mps, float inv_clat, float max_lat_speed,
+    float& ux, float& uy, float& uz) noexcept
+{
+    ux = isfinite(wind_mps.x) ? (wind_mps.x * inv_clat) : 0.0f;
+    uy = isfinite(wind_mps.y) ? (wind_mps.y * inv_clat) : 0.0f;
+    uz = isfinite(wind_mps.z) ? (wind_mps.z * inv_clat) : 0.0f;
+    const float u_sq = ux * ux + uy * uy + uz * uz;
+    if (u_sq > max_lat_speed * max_lat_speed) {
+        const float sc = max_lat_speed * rsqrtf(u_sq);
+        ux *= sc;
+        uy *= sc;
+        uz *= sc;
+    }
+}
+
 struct InnerSolidPred {
     const uint8_t* __restrict__ flags;
     __device__ __forceinline__ bool operator()(uint32_t idx) const noexcept {
@@ -164,9 +180,8 @@ __global__ void InitInnerGridKernel(
     const float dt = (ctrl->dt_inner_s > 0.0f) ? ctrl->dt_inner_s : kInnerDtSeconds;
     const float inv_clat = dt / dx;
 
-    const float ux = fminf(fmaxf(ctrl->ambient_wind.x * inv_clat, -0.30f), 0.30f);
-    const float uy = fminf(fmaxf(ctrl->ambient_wind.y * inv_clat, -0.30f), 0.30f);
-    const float uz = fminf(fmaxf(ctrl->ambient_wind.z * inv_clat, -0.30f), 0.30f);
+    float ux = 0.0f, uy = 0.0f, uz = 0.0f;
+    ClampLatWind(ctrl->ambient_wind, inv_clat, kLbmMaxLatSpeed, ux, uy, uz);
 
     const uint32_t bank = ctrl->active_brick_bank & 1u;
     const SdfMaterialBrick* bricks = (bank == 0u) ? bricks0 : bricks1;
@@ -231,9 +246,8 @@ __global__ void InitOuterGridKernel(
     const float dt = ctrl->dt_outer_s;
     const float inv_clat = dt / dx;
 
-    const float ux = fminf(fmaxf(ctrl->ambient_wind.x * inv_clat, -0.25f), 0.25f);
-    const float uy = fminf(fmaxf(ctrl->ambient_wind.y * inv_clat, -0.25f), 0.25f);
-    const float uz = fminf(fmaxf(ctrl->ambient_wind.z * inv_clat, -0.25f), 0.25f);
+    float ux = 0.0f, uy = 0.0f, uz = 0.0f;
+    ClampLatWind(ctrl->ambient_wind, inv_clat, kLbmMaxLatSpeed, ux, uy, uz);
 
     const uint32_t bank = ctrl->active_brick_bank & 1u;
     const SdfMaterialBrick* bricks = (bank == 0u) ? bricks0 : bricks1;
@@ -315,9 +329,8 @@ __global__ void UpdateInnerSolidFlagsKernel(
         // Newly uncovered air cell: seed clean equilibrium to avoid stale wall DDFs
         const float dt = (ctrl->dt_inner_s > 0.0f) ? ctrl->dt_inner_s : kInnerDtSeconds;
         const float inv_clat = dt / dx;
-        const float ux = fminf(fmaxf(ctrl->ambient_wind.x * inv_clat, -0.30f), 0.30f);
-        const float uy = fminf(fmaxf(ctrl->ambient_wind.y * inv_clat, -0.30f), 0.30f);
-        const float uz = fminf(fmaxf(ctrl->ambient_wind.z * inv_clat, -0.30f), 0.30f);
+        float ux = 0.0f, uy = 0.0f, uz = 0.0f;
+        ClampLatWind(ctrl->ambient_wind, inv_clat, kLbmMaxLatSpeed, ux, uy, uz);
         float feq[19];
         ComputeEquilibriumShifted(0.0f, ux, uy, uz, feq);
         EsotericPullWriteCellOwnSlots<kInnerGridDim>(d_inner_ddf, idx, ctrl->timestep_parity, feq);
@@ -330,6 +343,8 @@ __global__ void UpdateInnerSolidFlagsKernel(
 // Race-free warp-ballot update of outer 1-bit-per-cell solid bitmask in physical torus index order!
 // Iterates physical torus coords (tx, ty, tz) so each warp of 32 consecutive tx threads maps to
 // ONE exact 32-bit word in d_outer_solid_bits[idx >> 5]!
+// When d_outer_ddf != nullptr, any cell transitioning solid -> fluid is seeded with clean equilibrium
+// in the exact upcoming outer_timestep_parity.
 template <uint32_t N>
 __global__ void UpdateOuterSolidBitsKernel(
     const SimControlBlock*  __restrict__ ctrl,
@@ -337,6 +352,7 @@ __global__ void UpdateOuterSolidBitsKernel(
     const SdfMaterialBrick* __restrict__ bricks1,
     const SdfBrickHashSlot* __restrict__ hash0,
     const SdfBrickHashSlot* __restrict__ hash1,
+    __half*                 __restrict__ d_outer_ddf,
     uint32_t*               __restrict__ d_outer_solid_bits)
 {
     constexpr uint32_t kMask = N - 1u;
@@ -367,10 +383,33 @@ __global__ void UpdateOuterSolidBitsKernel(
     };
     const SdfSampleResult smp = SampleSdfVoxel(bricks, htab, hash_mask, ctrl->brick_voxel_size_m, p_world);
 
+    const uint32_t idx = tx + N * (ty + N * tz);
+    const uint32_t word_idx = idx >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    uint32_t old_word = 0u;
+    if (d_outer_ddf) {
+        if (lane == 0u) {
+            old_word = d_outer_solid_bits[word_idx];
+        }
+        old_word = __shfl_sync(0xFFFFFFFFu, old_word, 0);
+    }
+
     const uint32_t solid_word = __ballot_sync(0xFFFFFFFFu, smp.is_solid ? 1 : 0);
-    if ((threadIdx.x & 31u) == 0u) {
-        const uint32_t idx = tx + N * (ty + N * tz);
-        d_outer_solid_bits[idx >> 5] = solid_word;
+    if (lane == 0u) {
+        d_outer_solid_bits[word_idx] = solid_word;
+    }
+
+    if (d_outer_ddf && ((old_word & ~solid_word) != 0u)) {
+        const bool uncovered = (((old_word >> lane) & 1u) != 0u) && !smp.is_solid;
+        if (uncovered) {
+            const float inv_clat = ctrl->dt_outer_s / dx;
+            float ux = 0.0f, uy = 0.0f, uz = 0.0f;
+            ClampLatWind(ctrl->ambient_wind, inv_clat, kLbmMaxLatSpeed, ux, uy, uz);
+            float feq[19];
+            ComputeEquilibriumShifted(0.0f, ux, uy, uz, feq);
+            EsotericPullWriteCellOwnSlots<N>(d_outer_ddf, idx, ctrl->outer_timestep_parity, feq);
+        }
     }
 }
 
@@ -445,9 +484,10 @@ __global__ void ReinitInnerSlidingSlabKernel(
     d_force_y[idx] = 0.0f;
     d_force_z[idx] = 0.0f;
 
-    const float ux = smp.is_solid ? 0.0f : fminf(fmaxf(ctrl->ambient_wind.x * inv_clat, -0.30f), 0.30f);
-    const float uy = smp.is_solid ? 0.0f : fminf(fmaxf(ctrl->ambient_wind.y * inv_clat, -0.30f), 0.30f);
-    const float uz = smp.is_solid ? 0.0f : fminf(fmaxf(ctrl->ambient_wind.z * inv_clat, -0.30f), 0.30f);
+    float ux = 0.0f, uy = 0.0f, uz = 0.0f;
+    if (!smp.is_solid) {
+        ClampLatWind(ctrl->ambient_wind, inv_clat, kLbmMaxLatSpeed, ux, uy, uz);
+    }
 
     float feq[19];
     ComputeEquilibriumShifted(0.0f, ux, uy, uz, feq);
@@ -483,9 +523,8 @@ __global__ void ReinitOuterSlidingSlabKernel(
     const uint32_t idx = TorusIndex<N>(wx, wy, wz);
 
     const float inv_clat = ctrl->dt_outer_s / ctrl->dx_outer_m;
-    const float ux = fminf(fmaxf(ctrl->ambient_wind.x * inv_clat, -0.25f), 0.25f);
-    const float uy = fminf(fmaxf(ctrl->ambient_wind.y * inv_clat, -0.25f), 0.25f);
-    const float uz = fminf(fmaxf(ctrl->ambient_wind.z * inv_clat, -0.25f), 0.25f);
+    float ux = 0.0f, uy = 0.0f, uz = 0.0f;
+    ClampLatWind(ctrl->ambient_wind, inv_clat, kLbmMaxLatSpeed, ux, uy, uz);
 
     float feq[19];
     ComputeEquilibriumShifted(0.0f, ux, uy, uz, feq);
@@ -514,6 +553,12 @@ __global__ void SplatActuatorForcesKernel(
 
     const Vec3f pos = splat->pos_world[tid];
     const Vec3f F_n = splat->force_world_n[tid];
+    const float k_rad = splat->kernel_radius_m[tid];
+    if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z) ||
+        !isfinite(F_n.x) || !isfinite(F_n.y) || !isfinite(F_n.z) ||
+        !isfinite(k_rad)) {
+        return;
+    }
     if (F_n.lengthSq() <= 1e-18f) return;
 
     // Continuous local voxel-center coordinates inside 64^3 inner grid
@@ -530,13 +575,14 @@ __global__ void SplatActuatorForcesKernel(
         return;
     }
 
-    const float sigma_cells = fmaxf(0.75f, splat->kernel_radius_m[tid] / dx);
+    const float sigma_cells = fmaxf(0.75f, k_rad / dx);
     const float inv_2sig2   = 0.5f / (sigma_cells * sigma_cells);
 
     // First pass: accumulate normalization over non-solid 3x3x3 neighborhood
     float w_buf[27];
     uint32_t idx_buf[27];
-    float w_sum = 0.0f;
+    float w_fluid_sum = 0.0f;
+    float w_free_sum  = 0.0f;
     int k = 0;
 
     for (int oz = -1; oz <= 1; ++oz) {
@@ -551,27 +597,31 @@ __global__ void SplatActuatorForcesKernel(
                     ctrl->inner_origin.z + lz);
                 idx_buf[k] = idx;
 
+                const float rx = static_cast<float>(lx) - gx;
+                const float ry = static_cast<float>(ly) - gy;
+                const float rz = static_cast<float>(lz) - gz;
+                const float w = expf(-(rx * rx + ry * ry + rz * rz) * inv_2sig2);
+                w_free_sum += w;
+
                 if ((d_inner_flags[idx] & kCellFlagSolid) != 0u) {
                     w_buf[k] = 0.0f;
                 } else {
-                    const float rx = static_cast<float>(lx) - gx;
-                    const float ry = static_cast<float>(ly) - gy;
-                    const float rz = static_cast<float>(lz) - gz;
-                    const float w = expf(-(rx * rx + ry * ry + rz * rz) * inv_2sig2);
                     w_buf[k] = w;
-                    w_sum += w;
+                    w_fluid_sum += w;
                 }
                 ++k;
             }
         }
     }
 
-    if (w_sum <= 1e-12f) return;
+    if (w_fluid_sum <= 1e-12f) return;
 
     // F_lat = (F_N / (rho * dx^3)) * (dt^2 / dx)
+    // Preserve exact 100% momentum whenever >= 25% of the Gaussian kernel is in fluid;
+    // smoothly bound singular concentration when a station grazes an enclosed solid corner.
     const float dx2 = dx * dx;
     const float force_to_lat = (dt * dt) / (rho * dx2 * dx2);
-    const float inv_w_sum = 1.0f / w_sum;
+    const float inv_w_sum = 1.0f / fmaxf(w_fluid_sum, 0.25f * w_free_sum);
 
     const float fx_total = F_n.x * force_to_lat;
     const float fy_total = F_n.y * force_to_lat;
@@ -712,15 +762,15 @@ __global__ void ApplyInnerHaloFilippovaHanelKernel(
 
     if (!coupled) {
         const float inv_clat = dt_f / dx_f;
-        const float uax = fminf(fmaxf(ctrl->ambient_wind.x * inv_clat, -0.30f), 0.30f);
-        const float uay = fminf(fmaxf(ctrl->ambient_wind.y * inv_clat, -0.30f), 0.30f);
-        const float uaz = fminf(fmaxf(ctrl->ambient_wind.z * inv_clat, -0.30f), 0.30f);
+        float uax = 0.0f, uay = 0.0f, uaz = 0.0f;
+        ClampLatWind(ctrl->ambient_wind, inv_clat, kLbmMaxLatSpeed, uax, uay, uaz);
         ComputeEquilibriumShifted(0.0f, uax, uay, uaz, f_target);
     }
 
-    // Write Filippova-Hanel / ambient halo state directly into this boundary cell's own Esoteric Pull slots
-    // for the upcoming step parity (100% race-free, zero periodic wrap-around into interior).
-    EsotericPullWriteCellOwnSlots<kInnerGridDim>(d_inner_ddf, idx, ctrl->timestep_parity, f_target);
+    // Stream Filippova-Hanel / ambient halo state directly via EsotericPullStore at the current
+    // step parity (runs AFTER StepInnerLbmEsotericPullKernel, populating exact incoming populations
+    // for all adjacent interior cells on the next tick with zero periodic torus wrap-around!).
+    EsotericPullStore<kInnerGridDim>(d_inner_ddf, wx, wy, wz, ctrl->timestep_parity, f_target);
 
     float drho = f_target[0];
     float mx = 0.0f, my = 0.0f, mz = 0.0f;
@@ -738,6 +788,8 @@ __global__ void ApplyInnerHaloFilippovaHanelKernel(
 }
 
 // High-occupancy, 100% L2-pinned 64^3 Esoteric-Pull kernel (physical torus order for 128B coalescing!).
+// Executes strictly on interior fluid cells (1..62); halo cells are handled without warp divergence
+// by ApplyInnerHaloFilippovaHanelKernel right after this kernel.
 __global__ void StepInnerLbmEsotericPullKernel(
     const SimControlBlock* __restrict__ ctrl,
     __half*                __restrict__ d_inner_ddf,
@@ -753,11 +805,13 @@ __global__ void StepInnerLbmEsotericPullKernel(
     const uint32_t idx = tx + kInnerGridDim * (ty + kInnerGridDim * tz);
 
     const uint8_t flag = d_inner_flags[idx];
-    if ((flag & kCellFlagSolid) != 0u) {
-        // Esoteric Pull 2nd-order half-way bounce-back: solid cells skip collision completely!
-        d_inner_macro[idx] = LbmMacroFP16x4{
-            FloatToFP16S(0.0f), FloatToFP16S(0.0f), FloatToFP16S(0.0f), FloatToFP16S(0.0f)
-        };
+    if ((flag & (kCellFlagSolid | kCellFlagHalo)) != 0u) {
+        if ((flag & kCellFlagSolid) != 0u) {
+            // Esoteric Pull 2nd-order half-way bounce-back: solid cells skip collision completely!
+            d_inner_macro[idx] = LbmMacroFP16x4{
+                FloatToFP16S(0.0f), FloatToFP16S(0.0f), FloatToFP16S(0.0f), FloatToFP16S(0.0f)
+            };
+        }
         return;
     }
 
@@ -776,6 +830,16 @@ __global__ void StepInnerLbmEsotericPullKernel(
         d_force_y[idx] = 0.0f;
         d_force_z[idx] = 0.0f;
         d_inner_flags[idx] = static_cast<uint8_t>(flag & ~kCellFlagActuator);
+        const float f_sq = fx * fx + fy * fy + fz * fz;
+        constexpr float kMaxF2 = kLbmMaxLatForce * kLbmMaxLatForce;
+        if (!(f_sq <= kMaxF2)) {
+            if (f_sq > kMaxF2 && f_sq < 1.0e30f) {
+                const float sc = kLbmMaxLatForce * rsqrtf(f_sq);
+                fx *= sc; fy *= sc; fz *= sc;
+            } else {
+                fx = 0.0f; fy = 0.0f; fz = 0.0f;
+            }
+        }
     }
 
     const InnerSolidPred solid_pred{d_inner_flags};
@@ -783,7 +847,6 @@ __global__ void StepInnerLbmEsotericPullKernel(
     EsotericPullFusedStep<kInnerGridDim, true>(
         d_inner_ddf, tx, ty, tz, parity, solid_pred,
         fx, fy, fz, tau0_f,
-        false, 0.0f, 0.0f, 0.0f, 0.0f,
         drho, ux, uy, uz);
 
     d_inner_macro[idx] = LbmMacroFP16x4{
@@ -795,7 +858,59 @@ __global__ void StepInnerLbmEsotericPullKernel(
 // 6. Outer Canyon Esoteric-Pull LBM Kernel (128^3 @ 500 Hz OR 256^3 @ 125 Hz)
 //    Runs in 100% cache-line-aligned physical torus order (tx, ty, tz) with a
 //    27-word warp-parallel solid check skipping all 18 neighbor checks in air!
+//    Far-field 6-face boundary shell runs separately in ApplyOuterBoundaryKernel
+//    so interior warps have zero divergence and zero periodic torus wrap-around.
 // =============================================================================
+template <uint32_t N>
+__global__ void ApplyOuterBoundaryKernel(
+    const SimControlBlock* __restrict__ ctrl,
+    __half*                __restrict__ d_outer_ddf,
+    const uint32_t*        __restrict__ d_outer_solid_bits)
+{
+    constexpr int kDim = static_cast<int>(N);
+    constexpr uint32_t kFaceXY = static_cast<uint32_t>(kDim * kDim);
+    constexpr uint32_t kFaceXZ = static_cast<uint32_t>((kDim - 2) * kDim);
+    constexpr uint32_t kFaceYZ = static_cast<uint32_t>((kDim - 2) * (kDim - 2));
+    constexpr uint32_t kTotalBnd = 2u * kFaceXY + 2u * kFaceXZ + 2u * kFaceYZ;
+
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= kTotalBnd) return;
+
+    int lx = 0, ly = 0, lz = 0;
+    if (tid < 2u * kFaceXY) {
+        lx = (tid < kFaceXY) ? 0 : (kDim - 1);
+        const uint32_t rem = (tid < kFaceXY) ? tid : (tid - kFaceXY);
+        ly = static_cast<int>(rem & (N - 1u));
+        lz = static_cast<int>(rem / N);
+    } else if (tid < 2u * kFaceXY + 2u * kFaceXZ) {
+        const uint32_t t = tid - 2u * kFaceXY;
+        ly = (t < kFaceXZ) ? 0 : (kDim - 1);
+        const uint32_t rem = (t < kFaceXZ) ? t : (t - kFaceXZ);
+        lx = 1 + static_cast<int>(rem % static_cast<uint32_t>(kDim - 2));
+        lz = static_cast<int>(rem / static_cast<uint32_t>(kDim - 2));
+    } else {
+        const uint32_t t = tid - (2u * kFaceXY + 2u * kFaceXZ);
+        lz = (t < kFaceYZ) ? 0 : (kDim - 1);
+        const uint32_t rem = (t < kFaceYZ) ? t : (t - kFaceYZ);
+        lx = 1 + static_cast<int>(rem % static_cast<uint32_t>(kDim - 2));
+        ly = 1 + static_cast<int>(rem / static_cast<uint32_t>(kDim - 2));
+    }
+
+    const int wx = ctrl->outer_origin.x + lx;
+    const int wy = ctrl->outer_origin.y + ly;
+    const int wz = ctrl->outer_origin.z + lz;
+    const uint32_t idx = TorusIndex<N>(wx, wy, wz);
+    const OuterSolidPred solid_pred{d_outer_solid_bits};
+    if (solid_pred(idx)) return;
+
+    const float inv_clat = ctrl->dt_outer_s / ctrl->dx_outer_m;
+    float sp_ux = 0.0f, sp_uy = 0.0f, sp_uz = 0.0f;
+    ClampLatWind(ctrl->ambient_wind, inv_clat, kLbmMaxLatSpeed, sp_ux, sp_uy, sp_uz);
+    float feq[19];
+    ComputeEquilibriumShifted(0.0f, sp_ux, sp_uy, sp_uz, feq);
+    EsotericPullStore<N>(d_outer_ddf, wx, wy, wz, ctrl->outer_timestep_parity, feq);
+}
+
 template <uint32_t N>
 __global__ void StepOuterLbmEsotericPullKernel(
     const SimControlBlock* __restrict__ ctrl,
@@ -826,17 +941,19 @@ __global__ void StepOuterLbmEsotericPullKernel(
     }
     const bool warp_has_solid = (__ballot_sync(0xFFFFFFFFu, nb_word != 0u) != 0u);
 
+    // Skip outermost 1-cell far-field boundary (handled non-divergently by ApplyOuterBoundaryKernel)
+    const uint32_t lx = (tx - static_cast<uint32_t>(ctrl->outer_origin.x)) & kMask;
+    const uint32_t ly = (ty - static_cast<uint32_t>(ctrl->outer_origin.y)) & kMask;
+    const uint32_t lz = (tz - static_cast<uint32_t>(ctrl->outer_origin.z)) & kMask;
+    if (lx == 0u || lx == kMask || ly == 0u || ly == kMask || lz == 0u || lz == kMask) {
+        return;
+    }
+
     const uint32_t idx = tx + N * (ty + N * tz);
     const OuterSolidPred solid_pred{d_outer_solid_bits};
     if (warp_has_solid && solid_pred(idx)) {
         return;
     }
-
-    // Recover logical coords to detect outermost 1-cell open far-field sponge
-    const uint32_t lx = (tx - static_cast<uint32_t>(ctrl->outer_origin.x)) & kMask;
-    const uint32_t ly = (ty - static_cast<uint32_t>(ctrl->outer_origin.y)) & kMask;
-    const uint32_t lz = (tz - static_cast<uint32_t>(ctrl->outer_origin.z)) & kMask;
-    const bool is_boundary = (lx == 0u || lx == kMask || ly == 0u || ly == kMask || lz == 0u || lz == kMask);
 
     const uint32_t parity = ctrl->outer_timestep_parity;
     const float dx = ctrl->dx_outer_m;
@@ -844,26 +961,16 @@ __global__ void StepOuterLbmEsotericPullKernel(
     const float nu = (ctrl->nu_air > 0.0f) ? ctrl->nu_air : kAirKinViscosity;
     const float tau0 = 0.5f + 3.0f * nu * dt / (dx * dx);
 
-    float sp_ux = 0.0f, sp_uy = 0.0f, sp_uz = 0.0f;
-    if (is_boundary) {
-        const float inv_clat = dt / dx;
-        sp_ux = fminf(fmaxf(ctrl->ambient_wind.x * inv_clat, -0.25f), 0.25f);
-        sp_uy = fminf(fmaxf(ctrl->ambient_wind.y * inv_clat, -0.25f), 0.25f);
-        sp_uz = fminf(fmaxf(ctrl->ambient_wind.z * inv_clat, -0.25f), 0.25f);
-    }
-
     float drho = 0.0f, ux = 0.0f, uy = 0.0f, uz = 0.0f;
     if (!warp_has_solid) {
         EsotericPullFusedStep<N, false>(
             d_outer_ddf, tx, ty, tz, parity, solid_pred,
             0.0f, 0.0f, 0.0f, tau0,
-            is_boundary, 0.85f, sp_ux, sp_uy, sp_uz,
             drho, ux, uy, uz);
     } else {
         EsotericPullFusedStep<N, true>(
             d_outer_ddf, tx, ty, tz, parity, solid_pred,
             0.0f, 0.0f, 0.0f, tau0,
-            is_boundary, 0.85f, sp_ux, sp_uy, sp_uz,
             drho, ux, uy, uz);
     }
 }
@@ -959,11 +1066,11 @@ __global__ void RestrictFineToCoarseKernel(
     float uy_c   = (sum_uy   * inv_n) * f_to_c;
     float uz_c   = (sum_uz   * inv_n) * f_to_c;
 
-    // Keep coarse cell strictly subsonic
+    // Keep coarse cell strictly subsonic (Ma_lat <= 0.395 <= 0.40)
     drho_c = fminf(fmaxf(drho_c, -0.15f), 0.15f);
     const float u2 = ux_c * ux_c + uy_c * uy_c + uz_c * uz_c;
-    if (u2 > 0.25f * 0.25f) {
-        const float sc = 0.25f * rsqrtf(u2);
+    if (u2 > kLbmMaxLatSpeed * kLbmMaxLatSpeed) {
+        const float sc = kLbmMaxLatSpeed * rsqrtf(u2);
         ux_c *= sc;
         uy_c *= sc;
         uz_c *= sc;
@@ -980,6 +1087,7 @@ __global__ void RestrictFineToCoarseKernel(
 __global__ void ProbeWake64Kernel(
     const SimControlBlock* __restrict__ ctrl,
     const LbmMacroFP16x4*  __restrict__ d_inner_macro,
+    const uint8_t*         __restrict__ d_inner_flags,
     RotorWakeProbe64*      __restrict__ d_probe)
 {
     __shared__ uint32_t s_valid_lo;
@@ -1003,25 +1111,31 @@ __global__ void ProbeWake64Kernel(
     const float cs2_phys = (c_lat * c_lat) * kLbmCsSq;
 
     const Vec3f p = d_probe->probe_pos_world[tid];
-    const float gx = p.x / dx - static_cast<float>(ctrl->inner_origin.x) - 0.5f;
-    const float gy = p.y / dx - static_cast<float>(ctrl->inner_origin.y) - 0.5f;
-    const float gz = p.z / dx - static_cast<float>(ctrl->inner_origin.z) - 0.5f;
+    const bool p_finite = isfinite(p.x) && isfinite(p.y) && isfinite(p.z);
+    const float gx = p_finite ? (p.x / dx - static_cast<float>(ctrl->inner_origin.x) - 0.5f) : -100.0f;
+    const float gy = p_finite ? (p.y / dx - static_cast<float>(ctrl->inner_origin.y) - 0.5f) : -100.0f;
+    const float gz = p_finite ? (p.z / dx - static_cast<float>(ctrl->inner_origin.z) - 0.5f) : -100.0f;
 
     const int x0 = static_cast<int>(floorf(gx));
     const int y0 = static_cast<int>(floorf(gy));
     const int z0 = static_cast<int>(floorf(gz));
 
     constexpr int kDim = static_cast<int>(kInnerGridDim);
-    const bool in_bounds = (x0 >= 0 && x0 < kDim - 1 &&
+    const bool in_bounds = p_finite &&
+                           (x0 >= 0 && x0 < kDim - 1 &&
                             y0 >= 0 && y0 < kDim - 1 &&
                             z0 >= 0 && z0 < kDim - 1);
 
     if (in_bounds) {
-        const float fx = gx - static_cast<float>(x0);
-        const float fy = gy - static_cast<float>(y0);
-        const float fz = gz - static_cast<float>(z0);
+        const float fx = fminf(fmaxf(gx - static_cast<float>(x0), 0.0f), 1.0f);
+        const float fy = fminf(fmaxf(gy - static_cast<float>(y0), 0.0f), 1.0f);
+        const float fz = fminf(fmaxf(gz - static_cast<float>(z0), 0.0f), 1.0f);
 
-        float drho = 0.0f, ux = 0.0f, uy = 0.0f, uz = 0.0f;
+        float drho_fluid = 0.0f;
+        float drho_avg   = 0.0f;
+        float w_fluid    = 0.0f;
+        int   n_fluid    = 0;
+        float ux = 0.0f, uy = 0.0f, uz = 0.0f;
 #pragma unroll
         for (int oz = 0; oz <= 1; ++oz) {
             const float wz = oz ? fz : (1.0f - fz);
@@ -1036,14 +1150,27 @@ __global__ void ProbeWake64Kernel(
                         ctrl->inner_origin.x + x0 + ox,
                         ctrl->inner_origin.y + y0 + oy,
                         ctrl->inner_origin.z + z0 + oz);
+                    const bool is_solid = d_inner_flags && ((d_inner_flags[idx] & kCellFlagSolid) != 0u);
                     const LbmMacroFP16x4 m = d_inner_macro[idx];
-                    drho += w * FP16SToFloat(m.drho);
-                    ux   += w * FP16SToFloat(m.ux);
-                    uy   += w * FP16SToFloat(m.uy);
-                    uz   += w * FP16SToFloat(m.uz);
+                    // Velocity interpolates smoothly to 0 at solid corners (no-slip C0 boundary layer);
+                    // pressure perturbation normalizes over fluid corners to satisfy dp/dn = 0 at walls.
+                    if (!is_solid) {
+                        const float c_drho = FP16SToFloat(m.drho);
+                        drho_fluid += w * c_drho;
+                        drho_avg   += c_drho;
+                        w_fluid    += w;
+                        ++n_fluid;
+                        ux += w * FP16SToFloat(m.ux);
+                        uy += w * FP16SToFloat(m.uy);
+                        uz += w * FP16SToFloat(m.uz);
+                    }
                 }
             }
         }
+
+        const float drho = (w_fluid > 1e-6f)
+                         ? (drho_fluid / w_fluid)
+                         : ((n_fluid > 0) ? (drho_avg / static_cast<float>(n_fluid)) : 0.0f);
 
         d_probe->wake_vel_world_mps[tid] = Vec3f{ux * c_lat, uy * c_lat, uz * c_lat};
         d_probe->wake_density_kgm3[tid]  = rho * (1.0f + drho);
@@ -1122,11 +1249,12 @@ __global__ void ComputeInnerDiagnosticsKernel(
     if (!isfinite(drho) || !isfinite(ux) || !isfinite(uy) || !isfinite(uz)) {
         local_nan = 1u;
     }
-    // Check DDF slot 0 & a sample pair for NaN/Inf
-    if (!isfinite(FP16SToFloat(d_inner_ddf[idx])) ||
-        !isfinite(FP16SToFloat(d_inner_ddf[static_cast<size_t>(5u) * kInnerCells + idx])) ||
-        !isfinite(FP16SToFloat(d_inner_ddf[static_cast<size_t>(6u) * kInnerCells + idx]))) {
-        local_nan = 1u;
+    // Exhaustively check all 19 D3Q19 DDF slots for NaN/Inf
+#pragma unroll
+    for (uint32_t q = 0u; q < static_cast<uint32_t>(kD3Q19Q); ++q) {
+        if (!isfinite(FP16SToFloat(d_inner_ddf[static_cast<size_t>(q) * kInnerCells + idx]))) {
+            local_nan = 1u;
+        }
     }
 
     const bool is_solid = (d_inner_flags[idx] & kCellFlagSolid) != 0u;
@@ -1253,7 +1381,7 @@ cudaError_t LaunchInitLbmGrids(LbmGreenEngine& eng, const SimControlBlock& h_ctr
             eng.d_ctrl,
             eng.d_brick_window[0], eng.d_brick_window[1],
             eng.d_brick_hash[0],   eng.d_brick_hash[1],
-            eng.d_outer_solid_bits);
+            nullptr, eng.d_outer_solid_bits);
     } else {
         const dim3 outer_grid(kOuterBalancedDim / 128u, kOuterBalancedDim, kOuterBalancedDim);
         InitOuterGridKernel<kOuterBalancedDim><<<outer_grid, 128u, 0, stream>>>(
@@ -1267,7 +1395,7 @@ cudaError_t LaunchInitLbmGrids(LbmGreenEngine& eng, const SimControlBlock& h_ctr
             eng.d_ctrl,
             eng.d_brick_window[0], eng.d_brick_window[1],
             eng.d_brick_hash[0],   eng.d_brick_hash[1],
-            eng.d_outer_solid_bits);
+            nullptr, eng.d_outer_solid_bits);
     }
     return cudaGetLastError();
 }
@@ -1292,14 +1420,14 @@ cudaError_t LaunchUpdateSolidFlags(LbmGreenEngine& eng, bool update_inner, bool 
             eng.d_ctrl,
             eng.d_brick_window[0], eng.d_brick_window[1],
             eng.d_brick_hash[0],   eng.d_brick_hash[1],
-            eng.d_outer_solid_bits);
+            eng.d_outer_ddf, eng.d_outer_solid_bits);
     } else {
         const dim3 outer_grid(kOuterBalancedDim / 128u, kOuterBalancedDim, kOuterBalancedDim);
         UpdateOuterSolidBitsKernel<kOuterBalancedDim><<<outer_grid, 128u, 0, stream>>>(
             eng.d_ctrl,
             eng.d_brick_window[0], eng.d_brick_window[1],
             eng.d_brick_hash[0],   eng.d_brick_hash[1],
-            eng.d_outer_solid_bits);
+            eng.d_outer_ddf, eng.d_outer_solid_bits);
     }
     return cudaGetLastError();
 }
@@ -1329,7 +1457,7 @@ cudaError_t LaunchReinitSlidingSlabs(LbmGreenEngine& eng, bool reinit_inner, boo
             eng.d_ctrl,
             eng.d_brick_window[0], eng.d_brick_window[1],
             eng.d_brick_hash[0],   eng.d_brick_hash[1],
-            eng.d_outer_solid_bits);
+            eng.d_outer_ddf, eng.d_outer_solid_bits);
     } else {
         const dim3 outer_grid(kOuterBalancedDim / 128u, kOuterBalancedDim, kOuterBalancedDim);
         ReinitOuterSlidingSlabKernel<kOuterBalancedDim><<<outer_grid, 128u, 0, stream>>>(
@@ -1340,7 +1468,7 @@ cudaError_t LaunchReinitSlidingSlabs(LbmGreenEngine& eng, bool reinit_inner, boo
             eng.d_ctrl,
             eng.d_brick_window[0], eng.d_brick_window[1],
             eng.d_brick_hash[0],   eng.d_brick_hash[1],
-            eng.d_outer_solid_bits);
+            eng.d_outer_ddf, eng.d_outer_solid_bits);
     }
     return cudaGetLastError();
 }
@@ -1353,19 +1481,19 @@ cudaError_t LaunchSplatActuatorForces(LbmGreenEngine& eng, cudaStream_t stream) 
 }
 
 cudaError_t LaunchStepInnerLbm(LbmGreenEngine& eng, bool couple_from_outer, cudaStream_t stream) {
-    constexpr uint32_t kHaloCells = 23816u;
-    const uint32_t halo_blocks = (kHaloCells + 127u) / 128u;
-    ApplyInnerHaloFilippovaHanelKernel<<<halo_blocks, 128u, 0, stream>>>(
-        eng.d_ctrl, eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
-        eng.d_outer_ddf, eng.d_outer_solid_bits, couple_from_outer);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return err;
-
     const dim3 inner_grid(kInnerGridDim / 2u, kInnerGridDim, 1u); // 32 x 64 blocks x 128 threads = 262,144
     StepInnerLbmEsotericPullKernel<<<inner_grid, 128u, 0, stream>>>(
         eng.d_ctrl,
         eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
         eng.d_inner_force_x, eng.d_inner_force_y, eng.d_inner_force_z);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    constexpr uint32_t kHaloCells = 23816u;
+    const uint32_t halo_blocks = (kHaloCells + 127u) / 128u;
+    ApplyInnerHaloFilippovaHanelKernel<<<halo_blocks, 128u, 0, stream>>>(
+        eng.d_ctrl, eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
+        eng.d_outer_ddf, eng.d_outer_solid_bits, couple_from_outer);
     return cudaGetLastError();
 }
 
@@ -1374,9 +1502,19 @@ cudaError_t LaunchStepOuterLbm(LbmGreenEngine& eng, cudaStream_t stream) {
         const dim3 outer_grid(kOuterHighDomainDim / 128u, kOuterHighDomainDim, kOuterHighDomainDim);
         StepOuterLbmEsotericPullKernel<kOuterHighDomainDim><<<outer_grid, 128u, 0, stream>>>(
             eng.d_ctrl, eng.d_outer_ddf, eng.d_outer_solid_bits);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+        constexpr uint32_t kBnd256 = 2u * 256u * 256u + 2u * 254u * 256u + 2u * 254u * 254u;
+        ApplyOuterBoundaryKernel<kOuterHighDomainDim><<<(kBnd256 + 127u) / 128u, 128u, 0, stream>>>(
+            eng.d_ctrl, eng.d_outer_ddf, eng.d_outer_solid_bits);
     } else {
         const dim3 outer_grid(kOuterBalancedDim / 128u, kOuterBalancedDim, kOuterBalancedDim);
         StepOuterLbmEsotericPullKernel<kOuterBalancedDim><<<outer_grid, 128u, 0, stream>>>(
+            eng.d_ctrl, eng.d_outer_ddf, eng.d_outer_solid_bits);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+        constexpr uint32_t kBnd128 = 2u * 128u * 128u + 2u * 126u * 128u + 2u * 126u * 126u;
+        ApplyOuterBoundaryKernel<kOuterBalancedDim><<<(kBnd128 + 127u) / 128u, 128u, 0, stream>>>(
             eng.d_ctrl, eng.d_outer_ddf, eng.d_outer_solid_bits);
     }
     return cudaGetLastError();
@@ -1398,7 +1536,7 @@ cudaError_t LaunchRestrictFineToCoarse(LbmGreenEngine& eng, cudaStream_t stream)
 
 cudaError_t LaunchProbeWake64(LbmGreenEngine& eng, cudaStream_t stream) {
     ProbeWake64Kernel<<<1u, kWakeProbeStations, 0, stream>>>(
-        eng.d_ctrl, eng.d_inner_macro, eng.d_wake_probe);
+        eng.d_ctrl, eng.d_inner_macro, eng.d_inner_flags, eng.d_wake_probe);
     return cudaGetLastError();
 }
 
@@ -1647,19 +1785,19 @@ cudaError_t InitBlackwellLbmGreenEngine(
                 eng.d_inner_flags, eng.d_inner_force_x, eng.d_inner_force_y, eng.d_inner_force_z);
         }
 
-        ApplyInnerHaloFilippovaHanelKernel<<<kHaloBlocks, 128u, 0, eng.sim_stream>>>(
-            eng.d_ctrl, eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
-            eng.d_outer_ddf, eng.d_outer_solid_bits, eng.enable_outer_coupling);
         StepInnerLbmEsotericPullKernel<<<inner_grid_128, 128u, 0, eng.sim_stream>>>(
             eng.d_ctrl,
             eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
             eng.d_inner_force_x, eng.d_inner_force_y, eng.d_inner_force_z);
+        ApplyInnerHaloFilippovaHanelKernel<<<kHaloBlocks, 128u, 0, eng.sim_stream>>>(
+            eng.d_ctrl, eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
+            eng.d_outer_ddf, eng.d_outer_solid_bits, eng.enable_outer_coupling);
 
         if (h_pinned_probe) {
             cudaMemcpyAsync(eng.d_wake_probe->probe_pos_world, h_pinned_probe->probe_pos_world,
                             sizeof(h_pinned_probe->probe_pos_world), cudaMemcpyHostToDevice, eng.sim_stream);
             ProbeWake64Kernel<<<1u, kWakeProbeStations, 0, eng.sim_stream>>>(
-                eng.d_ctrl, eng.d_inner_macro, eng.d_wake_probe);
+                eng.d_ctrl, eng.d_inner_macro, eng.d_inner_flags, eng.d_wake_probe);
             cudaMemcpyAsync(h_pinned_probe, eng.d_wake_probe, sizeof(RotorWakeProbe64),
                             cudaMemcpyDeviceToHost, eng.sim_stream);
         }
@@ -1672,9 +1810,17 @@ cudaError_t InitBlackwellLbmGreenEngine(
 
         // Unambiguously locate dma_brick_node (and other DMA nodes) by inspecting captured memcpy targets
         size_t num_nodes = 0u;
-        cudaGraphGetNodes(eng.sim_graph, nullptr, &num_nodes);
+        err = cudaGraphGetNodes(eng.sim_graph, nullptr, &num_nodes);
+        if (err != cudaSuccess) {
+            DestroyBlackwellLbmGreenEngine(eng);
+            return err;
+        }
         std::vector<cudaGraphNode_t> nodes(num_nodes);
-        cudaGraphGetNodes(eng.sim_graph, nodes.data(), &num_nodes);
+        err = cudaGraphGetNodes(eng.sim_graph, nodes.data(), &num_nodes);
+        if (err != cudaSuccess) {
+            DestroyBlackwellLbmGreenEngine(eng);
+            return err;
+        }
         for (cudaGraphNode_t node : nodes) {
             cudaGraphNodeType ntype = cudaGraphNodeTypeEmpty;
             if (cudaGraphNodeGetType(node, &ntype) != cudaSuccess || ntype != cudaGraphNodeTypeMemcpy) {
@@ -1691,6 +1837,10 @@ cudaError_t InitBlackwellLbmGreenEngine(
             } else if (h_pinned_probe && p.dstPtr.ptr == h_pinned_probe) {
                 eng.dma_probe_out_node = node;
             }
+        }
+        if (!eng.dma_brick_node) {
+            DestroyBlackwellLbmGreenEngine(eng);
+            return cudaErrorInvalidValue;
         }
 
         err = cudaGraphInstantiate(&eng.sim_graph_exec, eng.sim_graph, 0ULL);
@@ -1715,18 +1865,18 @@ cudaError_t InitBlackwellLbmGreenEngine(
                 eng.d_ctrl, eng.d_actuator_splat,
                 eng.d_inner_flags, eng.d_inner_force_x, eng.d_inner_force_y, eng.d_inner_force_z);
         }
-        ApplyInnerHaloFilippovaHanelKernel<<<kHaloBlocks, 128u, 0, eng.sim_stream>>>(
-            eng.d_ctrl, eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
-            eng.d_outer_ddf, eng.d_outer_solid_bits, eng.enable_outer_coupling);
         StepInnerLbmEsotericPullKernel<<<inner_grid_128, 128u, 0, eng.sim_stream>>>(
             eng.d_ctrl,
             eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
             eng.d_inner_force_x, eng.d_inner_force_y, eng.d_inner_force_z);
+        ApplyInnerHaloFilippovaHanelKernel<<<kHaloBlocks, 128u, 0, eng.sim_stream>>>(
+            eng.d_ctrl, eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
+            eng.d_outer_ddf, eng.d_outer_solid_bits, eng.enable_outer_coupling);
         if (h_pinned_probe) {
             cudaMemcpyAsync(eng.d_wake_probe->probe_pos_world, h_pinned_probe->probe_pos_world,
                             sizeof(h_pinned_probe->probe_pos_world), cudaMemcpyHostToDevice, eng.sim_stream);
             ProbeWake64Kernel<<<1u, kWakeProbeStations, 0, eng.sim_stream>>>(
-                eng.d_ctrl, eng.d_inner_macro, eng.d_wake_probe);
+                eng.d_ctrl, eng.d_inner_macro, eng.d_inner_flags, eng.d_wake_probe);
             cudaMemcpyAsync(h_pinned_probe, eng.d_wake_probe, sizeof(RotorWakeProbe64),
                             cudaMemcpyDeviceToHost, eng.sim_stream);
         }
