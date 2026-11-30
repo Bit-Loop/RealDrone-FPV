@@ -81,7 +81,7 @@ fpv::Vec3f QuatToRageCamEulerDeg(const fpv::Quatd& q_in) noexcept {
     float        roll_deg  = 0.0f;
     float        yaw_deg   = 0.0f;
 
-    if (std::fabs(fz) < 0.9999) {
+    if (std::fabs(fz) < 0.999999) {
         roll_deg = static_cast<float>(std::atan2(-right.z, up.z)) * kRadToDeg;
         yaw_deg  = static_cast<float>(std::atan2(-fwd.x, fwd.y)) * kRadToDeg;
     } else {
@@ -128,8 +128,12 @@ std::vector<CapsuleProbeRay> BuildVelocityFanProbes(
     auto add_ray = [&](const fpv::Vec3f& dir, float len, ProbeRole role) {
         if (rays.size() >= limit) return;
         const fpv::Vec3f d = dir.normalized();
-        // Start slightly outside hub to avoid self-intersection
-        const fpv::Vec3f p0 = pos + d * (cfg.capsule_radius_m * 1.5f);
+        // Start forward/cone probes just outside CoM (0.04 m) so close walls never tunnel;
+        // start downward GroundEffect probe 1 capsule-radius ABOVE CoM so low-AGL/landed sweeps
+        // avoid RAGE initial-overlap degenerate normals and report accurate ground height.
+        const fpv::Vec3f p0 = (role == ProbeRole::GroundEffect)
+            ? (pos + fpv::Vec3f{0.0f, 0.0f, cfg.capsule_radius_m})
+            : (pos + d * 0.04f);
         const fpv::Vec3f p1 = pos + d * std::max(len, cfg.capsule_radius_m * 3.0f);
         rays.push_back(CapsuleProbeRay{p0, p1, cfg.capsule_radius_m, role});
     };
@@ -158,16 +162,19 @@ void BuildHitPatchTriangles(
     fpv::shm::ShmCollisionTriangle& out_tri0,
     fpv::shm::ShmCollisionTriangle& out_tri1) noexcept
 {
-    fpv::Vec3f n = surface_normal.normalized();
-    if (n.lengthSq() < 1e-6f) {
+    const float he = std::max(half_extent_m, 0.01f);
+    fpv::Vec3f n = surface_normal;
+    if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z) || n.lengthSq() < 1e-6f) {
         n = fpv::Vec3f{0.0f, 0.0f, 1.0f};
+    } else {
+        n = n.normalized();
     }
 
     const fpv::Vec3f ref = (std::fabs(n.z) < 0.9f)
         ? fpv::Vec3f{0.0f, 0.0f, 1.0f}
         : fpv::Vec3f{1.0f, 0.0f, 0.0f};
-    const fpv::Vec3f t1 = ref.cross(n).normalized() * half_extent_m;
-    const fpv::Vec3f t2 = n.cross(t1).normalized() * half_extent_m;
+    const fpv::Vec3f t1 = ref.cross(n).normalized() * he;
+    const fpv::Vec3f t2 = n.cross(t1).normalized() * he;
 
     const fpv::Vec3f p00 = hit_pos - t1 - t2;
     const fpv::Vec3f p10 = hit_pos + t1 - t2;
@@ -276,17 +283,29 @@ void Rdr2WorldStreamer::PollAndFlushPendingProbes(const WeatherEnvSample& weathe
     std::vector<PendingProbe> still_pending;
     still_pending.reserve(pending_probes_.size());
 
-    for (const PendingProbe& probe : pending_probes_) {
+    constexpr uint8_t kMaxPendingProbeAgeTicks = 8u;
+    for (PendingProbe probe : pending_probes_) {
         const ShapeTestResult res = backend_->GetShapeTestResult(probe.handle);
         if (res.status == 1) {
-            // Still executing asynchronously inside RAGE physics
-            still_pending.push_back(probe);
+            // Still executing asynchronously inside RAGE physics; expire stale handles so queue never stalls
+            if (++probe.age_ticks <= kMaxPendingProbeAgeTicks) {
+                still_pending.push_back(probe);
+            }
             continue;
         }
         if (res.status == 2 && res.hit) {
-            stats_.hits_collected++;
             const fpv::Vec3f hit_pos{res.end_coords.x, res.end_coords.y, res.end_coords.z};
-            const fpv::Vec3f hit_n{res.surface_normal.x, res.surface_normal.y, res.surface_normal.z};
+            if (!std::isfinite(hit_pos.x) || !std::isfinite(hit_pos.y) || !std::isfinite(hit_pos.z)) {
+                continue;
+            }
+            stats_.hits_collected++;
+            fpv::Vec3f hit_n{res.surface_normal.x, res.surface_normal.y, res.surface_normal.z};
+            if (!std::isfinite(hit_n.x) || !std::isfinite(hit_n.y) || !std::isfinite(hit_n.z) ||
+                hit_n.lengthSq() < 1e-6f) {
+                hit_n = fpv::Vec3f{0.0f, 0.0f, 1.0f};
+            } else {
+                hit_n = hit_n.normalized();
+            }
             const fpv::Vec3i chunk_coord = WorldToChunkCoord32m(hit_pos);
 
             auto& msg = batches[chunk_coord];
@@ -344,7 +363,7 @@ void Rdr2WorldStreamer::DispatchLookaheadProbes(const fpv::shm::ShmHostRenderSna
             player_ped_,
             7);
         if (h != 0) {
-            pending_probes_.push_back(PendingProbe{h, ray.role});
+            pending_probes_.push_back(PendingProbe{h, ray.role, 0u});
             stats_.probes_dispatched++;
         }
     }
@@ -450,30 +469,41 @@ void Rdr2WorldStreamer::ForceEmergencyCleanup() noexcept {
     pending_probes_.clear();
 
     if (backend_) {
-        // GUARANTEED CLEAR_FOCUS (0x86CCAF7CE493EFBE) + SET_FOCUS_ENTITY (0x955AEDD58F4BD309)
-        if (focus_overridden_) {
-            backend_->ClearHdArea();
-            backend_->ClearFocus();
-            stats_.clear_focus_calls++;
-            if (player_ped_ != 0 && backend_->DoesEntityExist(player_ped_)) {
-                backend_->SetFocusEntity(player_ped_);
+        try {
+            RagePed ped = player_ped_;
+            if (ped == 0 || !backend_->DoesEntityExist(ped)) {
+                ped = backend_->PlayerPedId();
             }
+
+            // GUARANTEED CLEAR_FOCUS (0x86CCAF7CE493EFBE) + SET_FOCUS_ENTITY (0x955AEDD58F4BD309)
+            if (focus_overridden_) {
+                backend_->ClearHdArea();
+                backend_->ClearFocus();
+                stats_.clear_focus_calls++;
+                if (ped != 0 && backend_->DoesEntityExist(ped)) {
+                    backend_->SetFocusEntity(ped);
+                }
+                focus_overridden_ = false;
+            }
+
+            if (script_cam_ != 0) {
+                backend_->RenderScriptCams(false, false, 0);
+                backend_->SetCamActive(script_cam_, false);
+                backend_->DestroyCam(script_cam_, false);
+                script_cam_ = 0;
+            }
+
+            if (ped_anchored_) {
+                if (ped != 0 && backend_->DoesEntityExist(ped)) {
+                    backend_->FreezeEntityPosition(ped, false);
+                    backend_->SetEntityInvincible(ped, false);
+                }
+                ped_anchored_ = false;
+            }
+        } catch (...) {
             focus_overridden_ = false;
-        }
-
-        if (script_cam_ != 0) {
-            backend_->RenderScriptCams(false, false, 0);
-            backend_->SetCamActive(script_cam_, false);
-            backend_->DestroyCam(script_cam_, false);
-            script_cam_ = 0;
-        }
-
-        if (ped_anchored_) {
-            if (player_ped_ != 0 && backend_->DoesEntityExist(player_ped_)) {
-                backend_->FreezeEntityPosition(player_ped_, false);
-                backend_->SetEntityInvincible(player_ped_, false);
-            }
-            ped_anchored_ = false;
+            ped_anchored_     = false;
+            script_cam_       = 0;
         }
     } else {
         focus_overridden_ = false;

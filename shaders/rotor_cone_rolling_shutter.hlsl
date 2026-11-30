@@ -53,7 +53,12 @@ RotorVSOut VS_RotorProxy(RotorVSIn input)
 // Analytical fraction of exposure sweep [phi0, phi0 + dPhi] overlapping blade [0, bladeArcW]
 float IntegrateWrappedBladeSweep(float phi0, float dPhi, float bladeArcW)
 {
-    float absSweep  = abs(dPhi);
+    float absSweep = abs(dPhi);
+    if (absSweep < 1e-5f) {
+        float s0 = phi0 - floor(phi0 / TWO_PI) * TWO_PI;
+        return (s0 <= bladeArcW) ? 1.0f : 0.0f;
+    }
+
     float fullTurns = floor(absSweep / TWO_PI);
     float remSweep  = absSweep - fullTurns * TWO_PI;
 
@@ -62,7 +67,7 @@ float IntegrateWrappedBladeSweep(float phi0, float dPhi, float bladeArcW)
 
     float o1 = max(0.0f, min(s + remSweep, bladeArcW) - max(s, 0.0f));
     float o2 = max(0.0f, min(s + remSweep, TWO_PI + bladeArcW) - max(s, TWO_PI));
-    return (fullTurns * bladeArcW + o1 + o2) / max(absSweep, 1e-5f);
+    return (fullTurns * bladeArcW + o1 + o2) / absSweep;
 }
 
 struct RotorPSOut

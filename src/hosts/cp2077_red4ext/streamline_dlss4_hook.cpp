@@ -42,7 +42,8 @@ TagAugmentPlan BuildAugmentedTagPlan(
 
     plan.augmented_tags.reserve(static_cast<size_t>(num_tags) + 2u);
 
-    for (uint32_t i = 0; i < num_tags; ++i) {
+    const uint32_t safe_num_tags = (incoming_tags != nullptr) ? num_tags : 0u;
+    for (uint32_t i = 0; i < safe_num_tags; ++i) {
         const TagDescriptor& t = incoming_tags[i];
         plan.augmented_tags.push_back(t);
 
@@ -100,8 +101,15 @@ std::atomic<uint64_t> g_set_tag_for_frame_count{0u};
 std::atomic<uint64_t> g_set_tag_legacy_count{0u};
 
 #if defined(_WIN32) && REALDRONE_HAS_MINHOOK && REALDRONE_HAS_STREAMLINE_HEADERS
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 PFun_slSetTagForFrame* g_orig_slSetTagForFrame = nullptr;
 PFun_slSetTag*         g_orig_slSetTag         = nullptr;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 PFun_slGetFeatureFunction* g_slGetFeatureFunction = nullptr;
 void* g_target_slSetTagForFrame = nullptr;
 void* g_target_slSetTag         = nullptr;
@@ -212,7 +220,7 @@ bool StreamlineDlss4Hook::Install(const StreamlineHookConfig& cfg, RotorPassCall
     }
 
     g_slGetFeatureFunction = reinterpret_cast<PFun_slGetFeatureFunction*>(
-        GetProcAddress(hSl, "slGetFeatureFunction"));
+        reinterpret_cast<void*>(GetProcAddress(hSl, "slGetFeatureFunction")));
 
     const MH_STATUS init_st = MH_Initialize();
     if (init_st != MH_OK && init_st != MH_ERROR_ALREADY_INITIALIZED) {

@@ -61,6 +61,15 @@ float4 PS_FpvRfLinkPostProcess(float4 svPos : SV_Position, float2 uv : TEXCOORD0
     bool osdPreRf   = osdEnabled && ((g_OsdFlags & 2u) != 0u);
     bool osdPostRf  = osdEnabled && !osdPreRf;
 
+    if (g_LinkMode >= 2u) {
+        float3 cleanRgb = g_SceneTex.SampleLevel(g_LinearClamp, uv, 0).rgb;
+        if (osdEnabled) {
+            float4 osd = g_OsdTex.SampleLevel(g_LinearClamp, uv, 0);
+            cleanRgb = lerp(cleanRgb, osd.rgb, saturate(osd.a * g_OsdOpacity));
+        }
+        return float4(saturate(cleanRgb), 1.0f);
+    }
+
     float lineIdx = floor(svPos.y);
     float lineRnd = Hash12(float2(lineIdx, (float)g_FrameSeed));
     float pixRnd  = Hash12(svPos.xy + float2((float)g_FrameSeed * 1.7f, (float)g_FrameSeed * 3.1f));

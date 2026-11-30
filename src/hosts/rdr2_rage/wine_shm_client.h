@@ -12,6 +12,7 @@
 
 #include "libfpv_hetero/shm_protocol.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -68,16 +69,27 @@ public:
     // Lock-free SPSC 48 kHz stereo Farassat 1A audio drain.
     uint32_t DrainAudioStereo(float* out_interleaved_lr, uint32_t max_frames) noexcept;
 
-    // Liveness heartbeat helpers.
-    void UpdateHostHeartbeat(uint64_t now_ns) noexcept;
-    bool IsDaemonAlive(uint64_t now_ns, uint64_t timeout_ns) const noexcept;
+    // Liveness heartbeat & hot-swap daemon-restart tracking helpers.
+    void     UpdateHostHeartbeat(uint64_t now_ns) noexcept;
+    bool     IsDaemonAlive(uint64_t now_ns, uint64_t timeout_ns) const noexcept;
+    bool     ConsumeDaemonRestartFlag() noexcept;
+    uint32_t DaemonRestartCount() const noexcept { return daemon_restart_count_.load(std::memory_order_acquire); }
+    uint64_t LastRenderSeq() const noexcept { return last_render_seq_.load(std::memory_order_acquire); }
 
     // Monotonic host timestamp in nanoseconds.
     static uint64_t MonotonicNowNs() noexcept;
 
 private:
-    fpv::shm::ShmSharedRegion* region_  = nullptr;
-    ShmBackendKind             backend_ = ShmBackendKind::None;
+    fpv::shm::ShmSharedRegion* region_      = nullptr;
+    ShmBackendKind             backend_     = ShmBackendKind::None;
+    fpv::shm::ShmHostEngine    host_engine_ = fpv::shm::ShmHostEngine::Rdr2Vulkan;
+
+    mutable std::atomic<uint32_t> observed_daemon_pid_{0u};
+    mutable std::atomic<uint64_t> last_render_seq_{0ULL};
+    mutable std::atomic<uint32_t> daemon_restart_count_{0u};
+    mutable std::atomic<bool>     restart_pending_{false};
+    mutable std::atomic<uint64_t> last_hb_value_{0ULL};
+    mutable std::atomic<uint64_t> last_hb_local_ns_{0ULL};
 
 #if defined(_WIN32)
     void* file_handle_    = nullptr; // HANDLE
