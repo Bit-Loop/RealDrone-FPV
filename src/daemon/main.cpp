@@ -446,6 +446,7 @@ struct DaemonRuntimeContext {
 
     // Atomic lifecycle & runtime counters
     std::atomic<bool>     stop{false};
+    std::atomic<bool>     gpu_init_done{false};
     std::atomic<uint64_t> hil_substeps{0ULL};
     std::atomic<uint64_t> imu_frames{0ULL};
     std::atomic<uint64_t> fc_ticks{0ULL};
@@ -570,6 +571,7 @@ int main(int argc, char** argv) {
         ground_chunk.boxes.push_back(ground_box);
         ctx->jolt_cache->InsertOrUpdateChunk(ground_chunk);
         ctx->sdf_compiler->SubmitChunkAsync(std::move(ground_chunk));
+        ctx->sdf_compiler->WaitAllIdle();
     }
 
     // -------------------------------------------------------------------------
@@ -834,10 +836,12 @@ int main(int argc, char** argv) {
         }
         std::vector<fpv::gpu::SdfMaterialBrick> dirty_batch(256u);
 #endif
+        ctx->gpu_init_done.store(true, std::memory_order_release);
 
         uint64_t last_dispatch_seq = 0ULL;
         uint32_t last_reset_epoch  = 0u;
         uint64_t last_evict_epoch  = 0ULL;
+        bool     initial_brick_sync = true;
         uint64_t next_hb_ns        = MonotonicNowNs();
 
         while (!ctx->stop.load(std::memory_order_acquire)) {
@@ -864,7 +868,8 @@ int main(int argc, char** argv) {
                 // flips the double-buffered GPU bank and indexes ONLY the uploaded slice as the
                 // complete active atlas, publish the full Morton-sorted active snapshot whenever
                 // chunks are added, updated, or evicted.
-                bool need_brick_sync = false;
+                bool need_brick_sync = initial_brick_sync;
+                initial_brick_sync   = false;
                 while (ctx->sdf_compiler->DrainDirtyBricksForDma(
                            dirty_batch.data(), static_cast<uint32_t>(dirty_batch.size())) > 0u) {
                     need_brick_sync = true;
@@ -914,6 +919,7 @@ int main(int argc, char** argv) {
 #else
             (void)last_reset_epoch;
             (void)last_evict_epoch;
+            (void)initial_brick_sync;
 #endif
         }
 
@@ -923,6 +929,12 @@ int main(int argc, char** argv) {
         }
 #endif
     });
+
+    // Wait until Core 15 finishes GPU Green Context init before launching Core 8 realtime flight loop
+    while (!ctx->gpu_init_done.load(std::memory_order_acquire) &&
+           !ctx->stop.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 
     // -------------------------------------------------------------------------
     // Thread: Core 8 (SMT0) — Master 8 kHz x 8 = 64 kHz HIL Loop
