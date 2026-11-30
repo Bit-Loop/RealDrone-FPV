@@ -337,8 +337,9 @@ void SimitlAdapter::DeliverCrsfFrame(const FpvCrsfPacket* pkt, bool dropped) {
     rc_target_norm_[2] = std::clamp(0.5f * (norm_ch[2] + 1.0f), 0.0f, 1.0f); // Throttle [0..1]
     rc_target_norm_[3] = norm_ch[3];                                         // Yaw [-1..+1]
 
-    // AUX1 (ch 4) = ARM switch, AUX4 (ch 7) = Crash-Flip / Turtle Mode
+    // AUX1 (ch 4) = ARM switch, AUX2 (ch 5) = ANGLE self-level mode, AUX4 (ch 7) = Crash-Flip / Turtle Mode
     const bool arm_sw    = (pkt->ch_11bit[4] >= 1400u);
+    const bool angle_sw  = (pkt->ch_11bit[5] >= 1400u);
     const bool turtle_sw = (pkt->ch_11bit[7] >= 1400u);
     if (arm_sw && !arm_switch_prev_) {
         arm_blocked_high_thr_ = (cfg_.require_low_thr_arm && rc_target_norm_[2] > 0.05f);
@@ -348,6 +349,7 @@ void SimitlAdapter::DeliverCrsfFrame(const FpvCrsfPacket* pkt, bool dropped) {
     }
     arm_switch_prev_          = arm_sw;
     stats_.armed              = arm_sw && !arm_blocked_high_thr_ && !stats_.failsafe_active;
+    stats_.angle_mode_active  = angle_sw;
     stats_.turtle_mode_active = stats_.armed && turtle_sw;
 
 #if defined(REALDRONE_WITH_SIMITL_BETAFLIGHT)
@@ -399,7 +401,22 @@ void SimitlAdapter::RunSchedulerTick(float out_motor_throttle_0_1[4]) {
         smoothed[i] = rc_pt3_[i].Step(rc_target_norm_[i], a_rc);
     }
 
-    // 3. Betaflight-style Acro PIDF + Quad-X Mixer
+    // Complementary roll/pitch attitude estimate for ANGLE self-leveling mode
+    {
+        const float acc_norm = std::sqrt(acc_g_[0] * acc_g_[0] + acc_g_[1] * acc_g_[1] + acc_g_[2] * acc_g_[2]);
+        est_roll_deg_  += gyro_filt_dps_[0] * dt_s;
+        est_pitch_deg_ += gyro_filt_dps_[1] * dt_s;
+        if (acc_norm > 0.35f && acc_norm < 2.5f) {
+            constexpr float kRad2Deg = 180.0f / kPiF;
+            const float acc_roll_deg  = std::atan2(acc_g_[1], acc_g_[2]) * kRad2Deg;
+            const float acc_pitch_deg = std::atan2(-acc_g_[0], std::hypot(acc_g_[1], acc_g_[2])) * kRad2Deg;
+            const float alpha_att     = std::clamp(dt_s / (0.35f + dt_s), 0.0f, 0.05f);
+            est_roll_deg_  += alpha_att * (acc_roll_deg - est_roll_deg_);
+            est_pitch_deg_ += alpha_att * (acc_pitch_deg - est_pitch_deg_);
+        }
+    }
+
+    // 3. Betaflight-style Acro/Angle PIDF + Quad-X Mixer
     if (!stats_.armed || stats_.failsafe_active) {
         for (int ax = 0; ax < 3; ++ax) {
             pid_i_[ax]        = 0.0f;
@@ -417,7 +434,12 @@ void SimitlAdapter::RunSchedulerTick(float out_motor_throttle_0_1[4]) {
         float       pid_out[3]{};
 
         for (int ax = 0; ax < 3; ++ax) {
-            const float sp      = sticks[ax] * cfg_.max_rate_dps[ax];
+            float sp = sticks[ax] * cfg_.max_rate_dps[ax];
+            if (stats_.angle_mode_active && ax < 2) {
+                const float target_deg = sticks[ax] * 55.0f;
+                const float est_deg    = (ax == 0) ? est_roll_deg_ : est_pitch_deg_;
+                sp = std::clamp((target_deg - est_deg) * 5.0f, -cfg_.max_rate_dps[ax], cfg_.max_rate_dps[ax]);
+            }
             const float err     = sp - gyro_filt_dps_[ax];
             const float d_gyro  = (gyro_filt_dps_[ax] - prev_gyro_d_[ax]) / std::max(dt_s, 1e-6f);
             const float d_sp    = (sp - prev_setpoint_[ax]) / std::max(dt_s, 1e-6f);

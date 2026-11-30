@@ -144,6 +144,10 @@ struct alignas(64) ShmRenderSnapshotRing {
 // =============================================================================
 // 3. Host -> Daemon World/Environment/Wind State (Latest-Snapshot Ring)
 // =============================================================================
+inline constexpr uint32_t kPilotBtnArmed     = 1u << 0; // Pilot arm request (AUX1)
+inline constexpr uint32_t kPilotBtnAngleMode = 1u << 1; // Self-leveling ANGLE mode (AUX2)
+inline constexpr uint32_t kPilotBtnTurtle    = 1u << 2; // Crash-flip / Turtle mode (AUX4)
+
 struct alignas(64) ShmHostEnvInput {
     uint64_t seq;
     uint64_t host_time_ns;
@@ -161,6 +165,9 @@ struct alignas(64) ShmHostEnvInput {
     uint32_t host_paused;
     uint32_t host_focus_on_drone;    // 1 when SET_FOCUS_POS_AND_VEL tracks drone
     uint32_t active_host_engine;     // ShmHostEngine
+    uint32_t pilot_input_active;     // 1 when host keyboard/fallback pilot axes are active
+    float    pilot_axes_aetr[4];     // Normalized AETR [-1..+1]: Roll, Pitch, Throttle, Yaw
+    uint32_t pilot_buttons;          // Bitmask of kPilotBtn* flags
     uint32_t reserved;
 };
 

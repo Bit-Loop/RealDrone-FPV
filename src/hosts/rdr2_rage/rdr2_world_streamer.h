@@ -73,6 +73,12 @@ struct WeatherEnvSample {
     float      air_temp_c        = 18.0f;
 };
 
+struct HostKeyboardPilotState {
+    bool     active        = false;
+    float    axes_aetr[4]{0.0f, 0.0f, -0.24f, 0.0f}; // Roll, Pitch, Throttle, Yaw in [-1..+1]
+    uint32_t buttons       = fpv::shm::kPilotBtnArmed;
+};
+
 struct StreamerStats {
     uint64_t focus_updates     = 0ULL;
     uint64_t clear_focus_calls = 0ULL;
@@ -124,7 +130,8 @@ public:
         WineShmClient* shm,
         uint64_t host_time_ns,
         uint32_t viewport_width,
-        uint32_t viewport_height);
+        uint32_t viewport_height,
+        const HostKeyboardPilotState* pilot_kbd = nullptr);
 
     // Normal recall (F key): transitions through Recalling and unconditionally restores focus & pilot.
     void EndFlight();

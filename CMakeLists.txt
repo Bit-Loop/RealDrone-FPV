@@ -245,6 +245,7 @@ set(AERO_SOURCES
   src/physics_bemt/rigid_body_imu.cpp
   src/physics_bemt/presets_loader.cpp
   src/audio_aero/farassat1a.cpp
+  src/audio_aero/live_audio_sink.cpp
 )
 set(_HAVE_AERO TRUE)
 foreach(_src IN LISTS AERO_SOURCES)
@@ -257,6 +258,14 @@ if(_HAVE_AERO)
   add_library(libfpv_hetero_aero STATIC ${AERO_SOURCES})
   set_target_properties(libfpv_hetero_aero PROPERTIES PREFIX "")
   realdrone_configure_cxx_target(libfpv_hetero_aero ON)
+  if(UNIX AND NOT APPLE)
+    find_library(REALDRONE_PULSE_SIMPLE_LIB NAMES pulse-simple)
+    find_library(REALDRONE_PULSE_LIB NAMES pulse)
+    if(REALDRONE_PULSE_SIMPLE_LIB AND REALDRONE_PULSE_LIB)
+      target_compile_definitions(libfpv_hetero_aero PUBLIC REALDRONE_WITH_PULSEAUDIO=1)
+      target_link_libraries(libfpv_hetero_aero PUBLIC "${REALDRONE_PULSE_SIMPLE_LIB}" "${REALDRONE_PULSE_LIB}")
+    endif()
+  endif()
 endif()
 
 # ==============================================================================
@@ -301,6 +310,7 @@ set(WORLD_HIL_SOURCES
   src/firmware_hil/multirate_scheduler.c
   src/firmware_hil/simitl_adapter.cpp
   src/firmware_hil/radio_hid_input.cpp
+  src/firmware_hil/gamepad_input.cpp
   src/firmware_hil/quicksilver_sitl_shim.c
 )
 set(_HAVE_WORLD_HIL TRUE)

@@ -104,6 +104,7 @@ struct VulkanHookStats {
     uint64_t        present_frames   = 0ULL;
     uint64_t        overlay_draws    = 0ULL;
     bool            vulkan_hooked    = false;
+    bool            pipeline_ready   = false;
     bool            dxgi_fallback    = false;
 };
 
@@ -148,6 +149,13 @@ OsdCellGrid FormatTelemetryOsdGrid(
     const fpv::shm::ShmHostRenderSnapshot& snap,
     OverlayMode mode) noexcept;
 
+// Rasterizes an OsdCellGrid into a crisp outlined RGBA8 bitmap (width = cols*8, height = rows*12).
+void RasterizeOsdGridToRgba(
+    const OsdCellGrid& grid,
+    std::vector<uint8_t>& out_rgba,
+    uint32_t& out_width,
+    uint32_t& out_height);
+
 // Cycles F8 overlay modes: AnalogNtsc -> HdZero36Slice -> CleanOsd -> Disabled -> AnalogNtsc.
 OverlayMode CycleOverlayMode(OverlayMode current) noexcept;
 
@@ -161,10 +169,12 @@ public:
     Rdr2VulkanHook& operator=(const Rdr2VulkanHook&) = delete;
 
     // Installs vulkan-1.dll hooks (primary) or DXGI Present fallback if preferred_api == Dx12.
+    // Safe to call early from DllMain (with shm_client == nullptr) and bind SHM later via BindShmClient().
     bool Install(
         WineShmClient* shm_client,
         Rdr2GraphicsApi preferred_api = Rdr2GraphicsApi::Vulkan,
         const std::string& shader_dir = "realdrone_shaders");
+    void BindShmClient(WineShmClient* shm_client) noexcept;
     void Uninstall();
 
     void        SetOverlayMode(OverlayMode mode) noexcept;

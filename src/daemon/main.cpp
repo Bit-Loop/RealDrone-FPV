@@ -10,12 +10,14 @@
 //   - Core 15        : CUDA 13.4 8-SM Blackwell Green Context Dispatcher + Blackbox Flush + SHM Heartbeat
 
 #include "audio_aero/farassat1a.h"
+#include "audio_aero/live_audio_sink.h"
 #include "collision_world/jolt_world_cache.h"
 #include "collision_world/sdf_brick_compiler.h"
 #include "daemon/arena.h"
 #include "daemon/blackbox_rewind.h"
 #include "daemon/shm_bridge.h"
 #include "daemon/topology.h"
+#include "firmware_hil/gamepad_input.h"
 #include "firmware_hil/multirate_scheduler.h"
 #include "firmware_hil/radio_hid_input.h"
 #include "firmware_hil/simitl_adapter.h"
@@ -172,9 +174,20 @@ struct alignas(64) FirmwareMotorCmdMsg {
     float    motors[fpv::kMaxMotors];
     uint8_t  armed;
     uint8_t  failsafe;
+    uint8_t  flight_mode; // 0 = ACRO, 1 = ANGLE, 3 = TURTLE
     uint8_t  elrs_lq;
     int8_t   elrs_rssi_dbm;
     int16_t  rc_cmd[4];
+};
+
+struct alignas(64) HostPilotInputMsg {
+    uint32_t active;
+    float    axes_aetr[4];
+    uint32_t buttons;
+};
+
+struct alignas(64) GamepadActionMsg {
+    uint32_t action_kind; // 1 = rewind_start, 2 = rewind_release, 3 = respawn, 4 = toggle_overlay
 };
 
 struct alignas(64) PoseToCcdMsg {
@@ -230,6 +243,9 @@ struct DaemonCliConfig {
     uint32_t             elrs_rate_hz   = 0u; // 0 = use preset default
     fpv::gpu::OuterGridTier outer_tier  = fpv::gpu::OuterGridTier::Balanced128;
     bool                 enable_cuda    = true;
+    bool                 enable_audio   = true;
+    bool                 gamepad_linear = false;
+    bool                 start_angle    = false;
     uint64_t             duration_ms    = 0ULL; // 0 = run until SIGINT/SIGTERM
     bool                 print_topology = false;
     bool                 show_help      = false;
@@ -248,6 +264,9 @@ void PrintUsage(const char* argv0) {
         "  --shm-name <name>     SHM filename under /dev/shm/<name>\n"
         "  --bbl <path>          Write lossless 8 kHz Blackbox log asynchronously to <path>\n"
         "  --no-cuda             Disable RTX 5070 8-SM Green Context CUDA backend\n"
+        "  --no-audio            Disable native Linux PipeWire/PulseAudio Farassat 1A playback\n"
+        "  --gamepad-linear      Use full linear throttle [0..100%%] instead of spring-center hover\n"
+        "  --angle               Start in self-leveling ANGLE mode instead of ACRO\n"
         "  --duration-ms <ms>    Bounded run duration in milliseconds (0 = run until signal)\n"
         "  --print-topology      Print discovered Dual-CCD L3 topology & DDR5 arena and exit\n"
         "  --help                Show this help\n",
@@ -272,6 +291,12 @@ bool ParseCli(int argc, char** argv, DaemonCliConfig& cfg) {
             cfg.print_topology = true;
         } else if (arg == "--no-cuda") {
             cfg.enable_cuda = false;
+        } else if (arg == "--no-audio") {
+            cfg.enable_audio = false;
+        } else if (arg == "--gamepad-linear") {
+            cfg.gamepad_linear = true;
+        } else if (arg == "--angle") {
+            cfg.start_angle = true;
         } else if (arg == "--preset") {
             const char* v = next_val("--preset");
             if (!v) return false;
@@ -430,6 +455,7 @@ struct DaemonRuntimeContext {
     fpv::shm::ShmBridge              shm;
     fpv::daemon::AsyncBlackboxWriter bbl_writer;
     fpv::daemon::InstantRewindBuffer rewind_buf;
+    fpv::audio::LiveAudioSink        live_audio;
 
     std::unique_ptr<fpv::world::JoltWorldCache>   jolt_cache;
     std::unique_ptr<fpv::world::SdfBrickCompiler> sdf_compiler;
@@ -437,6 +463,8 @@ struct DaemonRuntimeContext {
     // Inter-core lock-free channels
     SpscQueue<ImuToFirmwareMsg, 64>       imu_to_fc_queue;
     SpscLatestBox<FirmwareMotorCmdMsg>    fc_to_hil_motors;
+    SpscLatestBox<HostPilotInputMsg>      host_to_fc_pilot;
+    SpscQueue<GamepadActionMsg, 16>       gamepad_to_hil_actions;
     SpscLatestBox<PoseToCcdMsg>           hil_to_ccd_pose;
     SpscLatestBox<CcdContactMsg>          ccd_to_hil_contact;
     SpscQueue<AudioEmitMsg, 16>           hil_to_audio_queue;
@@ -549,6 +577,17 @@ int main(int argc, char** argv) {
                 fpv::aero::GetActiveSimdBackendName(),
                 fpv::audio::GetFarassatSimdBackendName());
 
+    // 5b. Start non-blocking Linux PipeWire/PulseAudio playback sink for live sessions
+    if (cli.enable_audio && cli.duration_ms == 0ULL && ctx->shm.region()) {
+        fpv::audio::LiveAudioConfig acfg{};
+        acfg.sample_rate_hz = ctx->shm.region()->audio_ring.sample_rate_hz ? ctx->shm.region()->audio_ring.sample_rate_hz : 48000u;
+        if (ctx->live_audio.Start(&ctx->shm.region()->audio_ring, acfg)) {
+            std::printf("[libfpv-hetero-server] Live Audio: %s\n", ctx->live_audio.BackendName().c_str());
+        } else {
+            std::printf("[libfpv-hetero-server] Live Audio: skipped (%s)\n", ctx->live_audio.BackendName().c_str());
+        }
+    }
+
     // 6. Initialize JoltPhysics 4 GiB LRU Cache (Core 10) & Async SdfMaterialBrick Compiler (Cores 11-13)
     const uint64_t jolt_budget = std::max<uint64_t>(
         256ULL << 20, ctx->arena_layout.jolt_sdf_lru.size_bytes);
@@ -595,36 +634,116 @@ int main(int argc, char** argv) {
         FpvElrsLinkInit(&elrs_link, ctx->preset.elrs_rate_hz, 0, 12000u, 0.0f, 0xE125500ULL);
 
         fpv::hil::RadioHidInput hid_radio{};
-        const bool hid_open = hid_radio.Open();
+        bool hid_open = hid_radio.Open();
+        if (hid_open) {
+            std::printf("[libfpv-hetero-server] Core 9 RC Input: EdgeTX/ELRS USB HID '%s'\n",
+                        hid_radio.DeviceInfo().product_name.c_str());
+        }
 
-        // Default armed gentle hover command when no USB HID radio is attached
+        fpv::hil::GamepadConfig gp_cfg{};
+        gp_cfg.throttle_mode = ctx->cli.gamepad_linear
+                                   ? fpv::hil::GamepadThrottleMode::LinearFull
+                                   : fpv::hil::GamepadThrottleMode::CenterHover;
+        gp_cfg.start_armed   = true;
+        gp_cfg.start_angle   = ctx->cli.start_angle;
+        fpv::hil::GamepadInput gamepad(gp_cfg);
+        bool gp_open = !hid_open && gamepad.Open();
+        if (gp_open) {
+            std::printf(
+                "[libfpv-hetero-server] Core 9 RC Input: Gamepad '%s' (%s) | Mode 2 (%s) — "
+                "A/Start:Arm Y/LB:Angle B:Rewind X:Respawn\n",
+                gamepad.DeviceName().c_str(),
+                gamepad.DevicePath().c_str(),
+                ctx->cli.gamepad_linear ? "Linear" : "CenterHover");
+        } else if (!hid_open && ctx->cli.duration_ms == 0ULL) {
+            std::printf(
+                "[libfpv-hetero-server] Core 9 RC Input: waiting for EdgeTX HID / Gamepad hot-plug "
+                "(RDR2 keyboard fallback active: W/S=Thr A/D=Yaw Arrows=Pitch/Roll Space=Arm Tab=Angle)\n");
+        }
+
+        // Default armed gentle hover command when no external controller or keyboard is active
         FpvCrsfPacket tx_pkt{};
         for (uint32_t c = 0; c < FPV_CRSF_CHANNEL_COUNT; ++c) {
             tx_pkt.ch_11bit[c] = FPV_CRSF_CHANNEL_MID;
         }
         tx_pkt.ch_11bit[2] = FpvFloatToCrsf11Bit(-0.35f); // ~32.5% hover throttle
         tx_pkt.ch_11bit[4] = FPV_CRSF_CHANNEL_MAX;         // AUX1 = Armed
+        tx_pkt.ch_11bit[5] = ctx->cli.start_angle ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;
         tx_pkt.lq_percent  = 100u;
         tx_pkt.rf_mode     = FpvElrsRateToRfMode(ctx->preset.elrs_rate_hz);
         tx_pkt.rssi_dbm    = -52;
         tx_pkt.snr_db      = 11;
         tx_pkt.tx_power_mw = 100u;
 
+        HostPilotInputMsg host_pilot{};
+        uint64_t          last_host_pilot_seq = 0ULL;
         uint64_t next_hid_poll_ns = MonotonicNowNs();
+        uint64_t next_hotplug_ns  = next_hid_poll_ns + 500000000ULL;
         uint64_t next_elrs_ns     = 1000000000ULL / std::max(1u, ctx->preset.elrs_rate_hz);
         float    motors[4]        = {0.0f, 0.0f, 0.0f, 0.0f};
         uint64_t fc_tick_counter  = 0ULL;
 
         while (!ctx->stop.load(std::memory_order_acquire)) {
-            if (hid_open) {
-                const uint64_t now_ns = MonotonicNowNs();
-                if (now_ns >= next_hid_poll_ns) {
+            const uint64_t now_ns = MonotonicNowNs();
+
+            // Periodic non-blocking hot-plug scan (every 500 ms when no EdgeTX HID is attached)
+            if (!hid_open && now_ns >= next_hotplug_ns) {
+                next_hotplug_ns = now_ns + 500000000ULL;
+                if (hid_radio.Open()) {
+                    hid_open = true;
+                    if (gp_open) {
+                        gamepad.Close();
+                        gp_open = false;
+                    }
+                    std::printf("[libfpv-hetero-server] Hot-plug: EdgeTX/ELRS USB HID '%s' active!\n",
+                                hid_radio.DeviceInfo().product_name.c_str());
+                } else if (!gp_open && gamepad.Open()) {
+                    gp_open = true;
+                    std::printf(
+                        "[libfpv-hetero-server] Hot-plug: Gamepad '%s' (%s) active! "
+                        "(A/Start:Arm Y/LB:Angle B:Rewind X:Respawn)\n",
+                        gamepad.DeviceName().c_str(), gamepad.DevicePath().c_str());
+                }
+            }
+
+            if (now_ns >= next_hid_poll_ns) {
+                next_hid_poll_ns = now_ns + 1000000ULL; // 1 kHz input poll
+                ctx->host_to_fc_pilot.tryRead(host_pilot, last_host_pilot_seq);
+
+                const uint8_t lq_now = FpvElrsGetLinkQualityPercent(&elrs_link);
+                const uint8_t rf_mod = FpvElrsRateToRfMode(ctx->preset.elrs_rate_hz);
+
+                if (hid_open) {
                     hid_radio.PollOnce();
-                    hid_radio.FillCrsfPacket(&tx_pkt,
-                                             FpvElrsGetLinkQualityPercent(&elrs_link),
-                                             FpvElrsRateToRfMode(ctx->preset.elrs_rate_hz),
-                                             tx_pkt.rssi_dbm, tx_pkt.snr_db, tx_pkt.tx_power_mw);
-                    next_hid_poll_ns = now_ns + 1000000ULL; // 1 kHz HID poll
+                    hid_radio.FillCrsfPacket(&tx_pkt, lq_now, rf_mod, tx_pkt.rssi_dbm, tx_pkt.snr_db, tx_pkt.tx_power_mw);
+                } else if (gp_open) {
+                    fpv::hil::GamepadPilotActions gact{};
+                    if (gamepad.PollOnce(&gact)) {
+                        gamepad.FillCrsfPacket(&tx_pkt, lq_now, rf_mod, tx_pkt.rssi_dbm, tx_pkt.snr_db, tx_pkt.tx_power_mw);
+                        if (gact.rewind_edge_down) ctx->gamepad_to_hil_actions.tryPush(GamepadActionMsg{1u});
+                        if (gact.rewind_edge_up)   ctx->gamepad_to_hil_actions.tryPush(GamepadActionMsg{2u});
+                        if (gact.respawn_pressed)  ctx->gamepad_to_hil_actions.tryPush(GamepadActionMsg{3u});
+                        if (gact.overlay_pressed)  ctx->gamepad_to_hil_actions.tryPush(GamepadActionMsg{4u});
+                    } else {
+                        gp_open = false;
+                        std::printf("[libfpv-hetero-server] Gamepad disconnected — waiting for reconnect / keyboard\n");
+                    }
+                } else if (host_pilot.active != 0u) {
+                    for (uint32_t c = 0; c < FPV_CRSF_CHANNEL_COUNT; ++c) {
+                        tx_pkt.ch_11bit[c] = FPV_CRSF_CHANNEL_MID;
+                    }
+                    for (int a = 0; a < 4; ++a) {
+                        tx_pkt.ch_11bit[a] = fpv::hil::NormalizedToCrsf11Bit(host_pilot.axes_aetr[a]);
+                    }
+                    tx_pkt.ch_11bit[4] = (host_pilot.buttons & fpv::shm::kPilotBtnArmed)
+                                             ? FPV_CRSF_CHANNEL_MAX
+                                             : FPV_CRSF_CHANNEL_MIN;
+                    tx_pkt.ch_11bit[5] = (host_pilot.buttons & fpv::shm::kPilotBtnAngleMode)
+                                             ? FPV_CRSF_CHANNEL_MAX
+                                             : FPV_CRSF_CHANNEL_MIN;
+                    tx_pkt.ch_11bit[7] = (host_pilot.buttons & fpv::shm::kPilotBtnTurtle)
+                                             ? FPV_CRSF_CHANNEL_MAX
+                                             : FPV_CRSF_CHANNEL_MIN;
                 }
             }
 
@@ -660,6 +779,7 @@ int main(int argc, char** argv) {
             for (int m = 0; m < fpv::kMaxMotors; ++m) out_cmd.motors[m] = motors[m];
             out_cmd.armed         = st.armed ? 1u : 0u;
             out_cmd.failsafe      = st.failsafe_active ? 1u : 0u;
+            out_cmd.flight_mode   = st.turtle_mode_active ? 3u : (st.angle_mode_active ? 1u : 0u);
             out_cmd.elrs_lq       = tx_pkt.lq_percent;
             out_cmd.elrs_rssi_dbm = tx_pkt.rssi_dbm;
             for (int c = 0; c < 4; ++c) {
@@ -668,6 +788,7 @@ int main(int argc, char** argv) {
             ctx->fc_to_hil_motors.publish(out_cmd);
         }
 
+        if (gp_open) gamepad.Close();
         if (hid_open) hid_radio.Close();
         simitl.Shutdown();
     });
@@ -1007,6 +1128,39 @@ int main(int argc, char** argv) {
                 if (env.air_density_kgm3 > 0.2f && env.air_density_kgm3 < 3.0f) {
                     phys.air_density_kgm3 = env.air_density_kgm3;
                 }
+                HostPilotInputMsg hp{};
+                hp.active  = env.pilot_input_active;
+                hp.buttons = env.pilot_buttons;
+                for (int a = 0; a < 4; ++a) hp.axes_aetr[a] = env.pilot_axes_aetr[a];
+                ctx->host_to_fc_pilot.publish(hp);
+            }
+
+            // 1b. Drain gamepad quick-action buttons (B=Rewind, X=Respawn, RB=ToggleOverlay)
+            GamepadActionMsg gact{};
+            while (ctx->gamepad_to_hil_actions.tryPop(gact)) {
+                if (gact.action_kind == 1u) {
+                    fpv::daemon::RewindSnapshot rewound{};
+                    if (ctx->rewind_buf.rewindBySeconds(3.0, rewound)) {
+                        phys.state = rewound.state;
+                        for (int m = 0; m < fpv::kMaxMotors; ++m) {
+                            fpv::aero::SyncDamageFromState(phys.rotors[m], m, phys.state.damage);
+                        }
+                        latest_wake   = rewound.wake_probe;
+                        latest_rf     = rewound.rf_state;
+                        rewind_active = 1u;
+                        ++reset_flow_epoch;
+                    }
+                } else if (gact.action_kind == 2u) {
+                    rewind_active = 0u;
+                } else if (gact.action_kind == 3u) {
+                    fpv::aero::InitQuadPhysicsEngine(
+                        phys, ctx->preset, fpv::ToVec3d(pilot_pos_world) + fpv::Vec3d{0.0, 0.0, 1.25}, 1.0);
+                    phys.state.armed = 1u;
+                    rewind_active    = 0u;
+                    ++reset_flow_epoch;
+                } else if (gact.action_kind == 4u) {
+                    osd_enabled = osd_enabled ? 0u : 1u;
+                }
             }
 
             fpv::shm::ShmCommandEvent cmd_evt{};
@@ -1015,10 +1169,13 @@ int main(int argc, char** argv) {
                     case fpv::shm::ShmCommandType::LaunchDrone:
                         phys.state.pos_world_m    = cmd_evt.pos_world_m;
                         phys.state.vel_world_mps  = {0.0, 0.0, 0.0};
-                        phys.state.orientation    = cmd_evt.orientation.normalized();
+                        phys.state.orientation    = (cmd_evt.orientation.normSq() > 0.01)
+                                                        ? cmd_evt.orientation.normalized()
+                                                        : fpv::Quatd{1.0, 0.0, 0.0, 0.0};
                         phys.state.omega_body_rad_s = {0.0, 0.0, 0.0};
                         phys.state.armed          = 1u;
                         phys.state.crashed        = 0u;
+                        phys.ground_z_m           = cmd_evt.pos_world_m.z - 1.30;
                         paused                    = false;
                         ++reset_flow_epoch;
                         break;
@@ -1043,15 +1200,22 @@ int main(int argc, char** argv) {
                     case fpv::shm::ShmCommandType::RewindRelease:
                         rewind_active = 0u;
                         break;
-                    case fpv::shm::ShmCommandType::RespawnAtHome:
-                        fpv::aero::InitQuadPhysicsEngine(
-                            phys, ctx->preset, fpv::ToVec3d(pilot_pos_world) + fpv::Vec3d{0.0, 0.0, 1.0}, 1.0);
+                    case fpv::shm::ShmCommandType::RespawnAtHome: {
+                        const fpv::Vec3d spawn_p =
+                            (cmd_evt.pos_world_m.lengthSq() > 1e-3)
+                                ? cmd_evt.pos_world_m
+                                : (fpv::ToVec3d(pilot_pos_world) + fpv::Vec3d{0.0, 0.0, 1.25});
+                        fpv::aero::InitQuadPhysicsEngine(phys, ctx->preset, spawn_p, 1.0);
+                        phys.ground_z_m  = spawn_p.z - 1.30;
                         phys.state.armed = 1u;
+                        paused           = false;
                         rewind_active    = 0u;
                         ++reset_flow_epoch;
                         break;
+                    }
                     case fpv::shm::ShmCommandType::RecallToPilot:
                         phys.state.armed = 0u;
+                        paused           = true;
                         break;
                     case fpv::shm::ShmCommandType::RepairProps:
                         phys.state.damage.resetIntact(ctx->preset.rotor_radius_m);
@@ -1073,13 +1237,18 @@ int main(int argc, char** argv) {
             }
 
             if (paused) {
+                ctx->live_audio.SetMuted(true);
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 next_tick_tp = SteadyClock::now();
                 continue;
             }
 
             // 2. Pull latest motor commands (Core 9), contact impulse/damage (Core 10), wake/RF (Core 15)
-            ctx->fc_to_hil_motors.tryRead(latest_cmd, last_cmd_seq);
+            if (ctx->fc_to_hil_motors.tryRead(latest_cmd, last_cmd_seq)) {
+                phys.state.armed       = latest_cmd.armed;
+                phys.state.flight_mode = latest_cmd.flight_mode;
+            }
+            ctx->live_audio.SetMuted(phys.state.armed == 0u);
             if (ctx->gpu_to_hil_wake.tryRead(latest_wake, last_wake_seq)) {
                 has_wake = true;
             }
@@ -1234,6 +1403,7 @@ int main(int argc, char** argv) {
     core14_thread.join();
     core15_thread.join();
 
+    ctx->live_audio.Stop();
     ctx->sdf_compiler->WaitAllIdle();
     ctx->bbl_writer.stopAsyncFileWriter();
     ctx->shm.close();

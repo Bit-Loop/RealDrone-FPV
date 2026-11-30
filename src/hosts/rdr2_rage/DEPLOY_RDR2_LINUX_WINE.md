@@ -112,7 +112,7 @@ Wine maps host `/` to `Z:\` by default (`dosdevices/z: -> /`), so `CreateFileW(L
 CCD1_CPUS=$(for c in /sys/devices/system/cpu/cpu[0-9]*; do \
     [ "$(cat "$c/cache/index3/id" 2>/dev/null)" = "1" ] && basename "$c" | sed 's/cpu//'; \
   done | paste -sd,)
-taskset -c "$CCD1_CPUS" ./build/libfpv_hetero_server --shm /dev/shm/realdrone_fpv_shm
+taskset -c "$CCD1_CPUS" ./build/libfpv-hetero-server --shm /dev/shm/realdrone_fpv_shm
 ```
 
 Verify `/dev/shm/realdrone_fpv_shm` appears immediately and `libfpv_hetero_server` reports `8-SM Green Context` + `12 MiB` L2 pinning active.

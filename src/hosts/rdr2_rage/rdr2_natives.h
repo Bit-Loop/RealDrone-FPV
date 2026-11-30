@@ -386,7 +386,7 @@ private:
         nativeInit(hash);
         PushAll(args...);
         R out{};
-        std::memcpy(&out, nativeCall(), sizeof(R));
+        std::memcpy(static_cast<void*>(&out), nativeCall(), sizeof(R));
         return out;
     }
 };

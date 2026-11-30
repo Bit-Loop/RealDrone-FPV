@@ -42,6 +42,7 @@ struct SimitlAdapterStats {
     bool     armed                  = false;
     bool     failsafe_active        = false;
     bool     turtle_mode_active     = false;
+    bool     angle_mode_active      = false;
     FpvImuModel imu_model           = FPV_IMU_ICM42688P_8KHZ;
 
     uint64_t total_clock_us         = 0;
@@ -147,6 +148,8 @@ private:
     float    pid_i_[3]{};
     float    prev_gyro_d_[3]{};
     float    dterm_filt_[3]{};
+    float    est_roll_deg_  = 0.0f;
+    float    est_pitch_deg_ = 0.0f;
     NotchFilter rpm_notches_[3][4]{}; // [axis][motor] dynamic RPM notch filters
 
     FpvFirmwareVTable vtable_{};

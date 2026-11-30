@@ -48,6 +48,7 @@ data/generated_luts/
 # Reference game-port clones & binary releases (local study only, untracked)
 references/*
 !references/README.md
+loader-src/
 
 # Telemetry, Blackbox (.bbl), and crash dumps
 *.bbl

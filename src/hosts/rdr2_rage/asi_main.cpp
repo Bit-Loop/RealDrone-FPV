@@ -16,10 +16,14 @@
 #include "rdr2_world_streamer.h"
 #include "wine_shm_client.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -148,14 +152,89 @@ struct QueuedKeyEvent {
     bool     was_down;
 };
 
-std::mutex                                g_key_mutex;
-std::vector<QueuedKeyEvent>               g_key_queue;
-std::atomic<bool>                         g_shutdown_requested{false};
-fpv::rdr2::Rdr2PeAudit                    g_pe_audit{};
-fpv::rdr2::ScriptHookRdr2Backend          g_native_backend;
-std::unique_ptr<fpv::rdr2::WineShmClient> g_shm_client;
+HMODULE                                       g_asi_module = nullptr;
+std::string                                   g_asi_dir;
+std::mutex                                    g_key_mutex;
+std::vector<QueuedKeyEvent>                   g_key_queue;
+std::atomic<bool>                             g_shutdown_requested{false};
+fpv::rdr2::Rdr2PeAudit                        g_pe_audit{};
+fpv::rdr2::ScriptHookRdr2Backend              g_native_backend;
+std::unique_ptr<fpv::rdr2::WineShmClient>     g_shm_client;
 std::unique_ptr<fpv::rdr2::Rdr2WorldStreamer> g_world_streamer;
 std::unique_ptr<fpv::rdr2::Rdr2VulkanHook>    g_vulkan_hook;
+std::thread                                   g_early_vk_thread;
+
+void LogAsi(const char* msg) noexcept {
+    const std::string log_path = g_asi_dir.empty() ? "realdrone_rdr2.log" : (g_asi_dir + "\\realdrone_rdr2.log");
+    FILE* f = std::fopen(log_path.c_str(), "a");
+    if (f) {
+        std::fprintf(f, "[RealDrone-ASI] %s\n", msg);
+        std::fclose(f);
+    }
+}
+
+std::string ResolveModuleDirectory(HMODULE mod) {
+    char buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameA(mod, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return ".";
+    }
+    std::string full(buf, len);
+    const size_t pos = full.find_last_of("\\/");
+    return (pos != std::string::npos) ? full.substr(0, pos) : ".";
+}
+
+struct KeyboardPilotTracker {
+    float throttle_norm  = -0.24f; // Starts near gentle hover trim
+    bool  armed          = true;
+    bool  angle_mode     = false;
+    bool  prev_space     = false;
+    bool  prev_tab       = false;
+    bool  ever_touched   = false;
+
+    fpv::rdr2::HostKeyboardPilotState Sample(float dt_s) noexcept {
+        auto down = [](int vk) noexcept -> bool {
+            return (GetAsyncKeyState(vk) & 0x8000) != 0;
+        };
+
+        const bool k_w     = down('W');
+        const bool k_s     = down('S');
+        const bool k_a     = down('A');
+        const bool k_d     = down('D');
+        const bool k_up    = down(VK_UP)    || down('I');
+        const bool k_down  = down(VK_DOWN)  || down('K');
+        const bool k_left  = down(VK_LEFT)  || down('J');
+        const bool k_right = down(VK_RIGHT) || down('L');
+        const bool k_space = down(VK_SPACE);
+        const bool k_tab   = down(VK_TAB);
+
+        if (k_w || k_s || k_a || k_d || k_up || k_down || k_left || k_right || k_space || k_tab) {
+            ever_touched = true;
+        }
+        if (k_space && !prev_space) {
+            armed = !armed;
+        }
+        if (k_tab && !prev_tab) {
+            angle_mode = !angle_mode;
+        }
+        prev_space = k_space;
+        prev_tab   = k_tab;
+
+        const float step = std::clamp(dt_s, 0.001f, 0.05f) * 1.15f;
+        if (k_w) throttle_norm = std::min(1.0f,  throttle_norm + step);
+        if (k_s) throttle_norm = std::max(-1.0f, throttle_norm - step);
+
+        fpv::rdr2::HostKeyboardPilotState out{};
+        out.active       = ever_touched;
+        out.axes_aetr[0] = (k_right ? 0.65f : 0.0f) - (k_left ? 0.65f : 0.0f); // Roll
+        out.axes_aetr[1] = (k_up    ? 0.65f : 0.0f) - (k_down ? 0.65f : 0.0f); // Pitch
+        out.axes_aetr[2] = throttle_norm;                                       // Throttle
+        out.axes_aetr[3] = (k_d     ? 0.65f : 0.0f) - (k_a    ? 0.65f : 0.0f); // Yaw
+        out.buttons      = (armed ? fpv::shm::kPilotBtnArmed : 0u) |
+                           (angle_mode ? fpv::shm::kPilotBtnAngleMode : 0u);
+        return out;
+    }
+};
 
 void OnKeyboardMessage(
     DWORD key,
@@ -177,22 +256,32 @@ void OnKeyboardMessage(
 void ScriptMain() {
     g_shm_client     = std::make_unique<fpv::rdr2::WineShmClient>();
     g_world_streamer = std::make_unique<fpv::rdr2::Rdr2WorldStreamer>(&g_native_backend);
-    g_vulkan_hook    = std::make_unique<fpv::rdr2::Rdr2VulkanHook>();
+    if (!g_vulkan_hook) {
+        g_vulkan_hook = std::make_unique<fpv::rdr2::Rdr2VulkanHook>();
+    }
+
+    const std::string shader_dir = g_asi_dir + "\\realdrone_shaders";
 
     // Connect zero-copy Wine Z:\dev\shm\realdrone_fpv_shm (or Win32 Named File Mapping fallback)
     fpv::rdr2::ShmClientOptions shm_opts{};
     shm_opts.host_engine = fpv::shm::ShmHostEngine::Rdr2Vulkan;
-    (void)g_shm_client->Connect(shm_opts);
+    const bool connected_init = g_shm_client->Connect(shm_opts);
+    LogAsi(connected_init ? "Connected to native Linux CCD1 SHM bridge." : "SHM daemon not yet open; will auto-retry.");
 
-    // Arm post-TAA Vulkan vkQueuePresentKHR overlay hook (DXGI Present fallback if DX12)
-    (void)g_vulkan_hook->Install(g_shm_client.get(), fpv::rdr2::Rdr2GraphicsApi::Vulkan, "realdrone_shaders");
+    // Ensure post-TAA Vulkan vkQueuePresentKHR overlay hook is armed & bound to SHM
+    (void)g_vulkan_hook->Install(g_shm_client.get(), fpv::rdr2::Rdr2GraphicsApi::Vulkan, shader_dir);
+    g_vulkan_hook->BindShmClient(g_shm_client.get());
 
+    KeyboardPilotTracker kbd_pilot{};
     uint64_t reconnect_ticks = 0ULL;
 
     while (!g_shutdown_requested.load(std::memory_order_acquire)) {
         // Retry zero-copy SHM attach periodically if daemon starts after RDR2.exe
         if (!g_shm_client->IsConnected() && (++reconnect_ticks % 120ULL == 0ULL)) {
-            (void)g_shm_client->Connect(shm_opts);
+            if (g_shm_client->Connect(shm_opts)) {
+                g_vulkan_hook->BindShmClient(g_shm_client.get());
+                LogAsi("Attached to CCD1 SHM bridge on retry.");
+            }
         }
 
         // Drain queued ScriptHookRDR2 keyboard events on the safe script thread
@@ -202,13 +291,19 @@ void ScriptMain() {
             keys.swap(g_key_queue);
         }
         for (const QueuedKeyEvent& ev : keys) {
-            (void)fpv::rdr2::DispatchRdr2HotkeyEvent(
+            const auto act = fpv::rdr2::DispatchRdr2HotkeyEvent(
                 ev.vk_code,
                 ev.is_up,
                 ev.was_down,
                 *g_world_streamer,
                 *g_vulkan_hook,
                 g_shm_client.get());
+            if (act.toggled_flight) {
+                LogAsi(g_world_streamer->IsActive() ? "F7: FPV flight LAUNCHED." : "F7: FPV flight ENDED (CLEAR_FOCUS).");
+            }
+            if (act.recalled_pilot) {
+                LogAsi("F: Pilot recall completed (CLEAR_FOCUS).");
+            }
         }
 
         if (g_world_streamer->IsActive() && g_shm_client->IsConnected()) {
@@ -217,8 +312,10 @@ void ScriptMain() {
                 const fpv::rdr2::VulkanHookStats vstats = g_vulkan_hook->GetStats();
                 const uint32_t vp_w = vstats.swapchain_width  ? vstats.swapchain_width  : 2560u;
                 const uint32_t vp_h = vstats.swapchain_height ? vstats.swapchain_height : 1440u;
+                const float dt_s = std::max(0.001f, g_native_backend.GetFrameTime());
+                const fpv::rdr2::HostKeyboardPilotState kbd = kbd_pilot.Sample(dt_s);
                 g_world_streamer->TickStreaming(
-                    snap, g_shm_client.get(), fpv::rdr2::WineShmClient::MonotonicNowNs(), vp_w, vp_h);
+                    snap, g_shm_client.get(), fpv::rdr2::WineShmClient::MonotonicNowNs(), vp_w, vp_h, &kbd);
             }
         }
 
@@ -237,14 +334,43 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID /*lpReserved*/) {
     switch (reason) {
         case DLL_PROCESS_ATTACH: {
             DisableThreadLibraryCalls(hInstance);
+            g_asi_module = hInstance;
+            g_asi_dir    = ResolveModuleDirectory(hInstance);
+
             // Verify RDR2.exe 1.0.1491.50 PE identity (PE_timestamp = 0x65eec92e, SizeOfImage = 0x7397600)
             g_pe_audit = fpv::rdr2::ScriptHookRdr2Backend::VerifyCurrentProcessPe();
             if (!g_pe_audit.valid_pe) {
                 return FALSE;
             }
-            // Note: Exact timestamp 0x65eec92e enables future RAGE static-bound offsets;
-            // patch-proof START_SHAPE_TEST_CAPSULE + native dual-focus streaming still runs cleanly.
+
+            char msg[192]{};
+            std::snprintf(msg, sizeof(msg),
+                          "Loaded realdrone_rdr2.asi (PE ts=0x%08X size=0x%08X exact1491_50=%s)",
+                          g_pe_audit.found_timestamp, g_pe_audit.found_image_size,
+                          g_pe_audit.exact_1491_50() ? "YES" : "NO");
+            LogAsi(msg);
+
             g_shutdown_requested.store(false, std::memory_order_release);
+
+            // Arm Vulkan MinHook detours from a detached worker AFTER DllMain releases the
+            // Win32 Loader Lock (MH_EnableHook suspends sibling threads, so never run it inside DllMain!).
+            g_vulkan_hook = std::make_unique<fpv::rdr2::Rdr2VulkanHook>();
+            const std::string shader_dir = g_asi_dir + "\\realdrone_shaders";
+            g_early_vk_thread = std::thread([shader_dir]() {
+                Sleep(50);
+                for (int tries = 0; tries < 6000 && !g_shutdown_requested.load(std::memory_order_acquire); ++tries) {
+                    if (GetModuleHandleW(L"vulkan-1.dll") != nullptr) {
+                        if (g_vulkan_hook &&
+                            g_vulkan_hook->Install(nullptr, fpv::rdr2::Rdr2GraphicsApi::Vulkan, shader_dir)) {
+                            LogAsi("Early vulkan-1.dll watcher attached before VkDevice creation.");
+                        }
+                        break;
+                    }
+                    Sleep(5);
+                }
+            });
+            g_early_vk_thread.detach();
+
             scriptRegister(hInstance, ScriptMain);
             keyboardHandlerRegister(OnKeyboardMessage);
             break;

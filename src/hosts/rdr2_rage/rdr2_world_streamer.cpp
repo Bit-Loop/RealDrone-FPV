@@ -353,7 +353,8 @@ void Rdr2WorldStreamer::TickStreaming(
     WineShmClient* shm,
     uint64_t host_time_ns,
     uint32_t viewport_width,
-    uint32_t viewport_height)
+    uint32_t viewport_height,
+    const HostKeyboardPilotState* pilot_kbd)
 {
     if (!backend_ || !IsActive()) {
         return;
@@ -420,6 +421,14 @@ void Rdr2WorldStreamer::TickStreaming(
         env.host_paused            = 0u;
         env.host_focus_on_drone    = focus_overridden_ ? 1u : 0u;
         env.active_host_engine     = static_cast<uint32_t>(fpv::shm::ShmHostEngine::Rdr2Vulkan);
+        if (pilot_kbd && pilot_kbd->active) {
+            env.pilot_input_active = 1u;
+            for (int a = 0; a < 4; ++a) env.pilot_axes_aetr[a] = pilot_kbd->axes_aetr[a];
+            env.pilot_buttons      = pilot_kbd->buttons;
+        } else {
+            env.pilot_input_active = 0u;
+            env.pilot_buttons      = 0u;
+        }
 
         shm->PublishHostEnv(env);
         shm->UpdateHostHeartbeat(host_time_ns);
