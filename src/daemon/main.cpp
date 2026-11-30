@@ -451,6 +451,7 @@ struct DaemonRuntimeContext {
     std::atomic<uint64_t> fc_ticks{0ULL};
     std::atomic<uint64_t> ccd_sweeps{0ULL};
     std::atomic<uint64_t> chunks_ingested{0ULL};
+    std::atomic<uint64_t> sdf_evict_epoch{0ULL};
     std::atomic<uint64_t> audio_frames_emitted{0ULL};
     std::atomic<uint64_t> gpu_steps{0ULL};
     std::atomic<uint64_t> shm_snapshots_published{0ULL};
@@ -752,6 +753,7 @@ int main(int argc, char** argv) {
                 ctx->jolt_cache->IngestShmChunk(chunk_msg);
                 if ((chunk_msg.flags & fpv::shm::kChunkFlagEvict) != 0u) {
                     ctx->sdf_compiler->EvictChunkBricks(chunk_msg.chunk_coord_32m);
+                    ctx->sdf_evict_epoch.fetch_add(1ULL, std::memory_order_release);
                 } else {
                     ctx->sdf_compiler->SubmitShmChunkAsync(chunk_msg);
                 }
@@ -835,6 +837,7 @@ int main(int argc, char** argv) {
 
         uint64_t last_dispatch_seq = 0ULL;
         uint32_t last_reset_epoch  = 0u;
+        uint64_t last_evict_epoch  = 0ULL;
         uint64_t next_hb_ns        = MonotonicNowNs();
 
         while (!ctx->stop.load(std::memory_order_acquire)) {
@@ -857,8 +860,35 @@ int main(int argc, char** argv) {
                     gpu_engine.resetFlowField(dmsg.drone_pos_world, dmsg.ambient_wind_mps);
                 }
 
-                const uint32_t dirty_count = ctx->sdf_compiler->DrainDirtyBricksForDma(
-                    dirty_batch.data(), static_cast<uint32_t>(dirty_batch.size()));
+                // Drain all dirty notifications & check eviction epoch; because stepInner4kHz
+                // flips the double-buffered GPU bank and indexes ONLY the uploaded slice as the
+                // complete active atlas, publish the full Morton-sorted active snapshot whenever
+                // chunks are added, updated, or evicted.
+                bool need_brick_sync = false;
+                while (ctx->sdf_compiler->DrainDirtyBricksForDma(
+                           dirty_batch.data(), static_cast<uint32_t>(dirty_batch.size())) > 0u) {
+                    need_brick_sync = true;
+                }
+                const uint64_t cur_evict_epoch = ctx->sdf_evict_epoch.load(std::memory_order_acquire);
+                if (cur_evict_epoch != last_evict_epoch) {
+                    last_evict_epoch = cur_evict_epoch;
+                    need_brick_sync  = true;
+                }
+
+                fpv::world::MortonBrickHashTable active_atlas;
+                const fpv::gpu::SdfMaterialBrick* upload_ptr   = nullptr;
+                uint32_t                          upload_count = 0u;
+                if (need_brick_sync) {
+                    active_atlas = ctx->sdf_compiler->BuildHashTableSnapshot();
+                    if (active_atlas.BrickCount() > 0u) {
+                        upload_ptr   = active_atlas.Bricks().data();
+                        upload_count = static_cast<uint32_t>(
+                            std::min<std::size_t>(active_atlas.BrickCount(), fpv::gpu::kSdfBricksPerBank));
+                    } else {
+                        // All chunks evicted -> explicitly clear the active GPU brick bank
+                        gpu_engine.uploadSdfBricks(nullptr, 0u, false);
+                    }
+                }
 
                 fpv::gpu::RotorWakeProbe64 probe_out{};
                 fpv::gpu::RfChannelState   rf_out{};
@@ -870,8 +900,8 @@ int main(int argc, char** argv) {
                         dmsg.probe_pos_world,
                         &probe_out,
                         &rf_out,
-                        dirty_count > 0u ? dirty_batch.data() : nullptr,
-                        dirty_count,
+                        upload_ptr,
+                        upload_count,
                         true))
                 {
                     ctx->gpu_to_hil_wake.publish(probe_out);
@@ -883,6 +913,7 @@ int main(int argc, char** argv) {
             }
 #else
             (void)last_reset_epoch;
+            (void)last_evict_epoch;
 #endif
         }
 

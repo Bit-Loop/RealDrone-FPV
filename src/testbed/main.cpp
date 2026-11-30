@@ -122,6 +122,7 @@ bool ParseCli(int argc, char** argv, TestbedCli& cli) {
     return true;
 }
 
+#if defined(REALDRONE_HAS_CUDA)
 void FillProbePositionsWorld(
     const fpv::DroneState6DOF& state,
     const fpv::SimPresetParams& preset,
@@ -145,6 +146,7 @@ void FillProbePositionsWorld(
         }
     }
 }
+#endif
 
 uint64_t FloorPow2U64(uint64_t v) noexcept {
     if (v == 0ULL) return 0ULL;
@@ -263,8 +265,8 @@ int main(int argc, char** argv) {
     require(brick_table.BrickCount() > 0u, "SdfBrickCompiler must compile >0 canyon bricks");
 
     // Initialize RTX 5070 Blackwell 8-SM Green Context GPU LBM + 5.8 GHz RF Engine
-    bool gpu_active = false;
 #if defined(REALDRONE_HAS_CUDA)
+    bool gpu_active = false;
     fpv::gpu::GpuCfdEngine gpu_engine;
     if (cli.enable_cuda) {
         fpv::gpu::GpuCfdConfig gcfg{};
@@ -368,8 +370,10 @@ int main(int argc, char** argv) {
     double   max_thrust_n      = 0.0;
     float    min_vbat_sag_v    = 100.0f;
     float    max_vbat_ocv_v    = 0.0f;
+#if defined(REALDRONE_HAS_CUDA)
     uint32_t gpu_lbm_steps     = 0u;
     float    peak_wake_uz_mps  = 0.0f;
+#endif
 
     const auto flight_t0 = SteadyClock::now();
     for (uint32_t s = 0; s < kFlightSubsteps; ++s) {
