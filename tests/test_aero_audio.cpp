@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -92,7 +93,7 @@ double FindPeakFreqHz(const std::vector<double>& sig, double fs_hz, double f_lo,
 // Test 1: 360-Degree Viterna-Corrigan C^1 Continuity, Turtle Mode & SIMD Parity
 // ============================================================================
 void TestPolar360() {
-    std::printf("[1/8] Testing 360-deg Re-Scaled Viterna-Corrigan Polars & SIMD Parity...\n");
+    std::printf("[1/14] Testing 360-deg Re-Scaled Viterna-Corrigan Polars & SIMD Parity...\n");
 
     using namespace fpv::aero;
     const Polar360Params p_whoop = MakePolarPreset(PolarPresetId::Whoop31to40mm);
@@ -186,7 +187,7 @@ void TestPolar360() {
 // Test 2: UIUC Wind-Tunnel PropDB Static & Advance-Ratio BEMT Validation
 // ============================================================================
 void TestUiucPropValidation() {
-    std::printf("[2/8] Validating 16-Station BEMT against Real UIUC Wind-Tunnel Data...\n");
+    std::printf("[2/14] Validating 16-Station BEMT against Real UIUC Wind-Tunnel Data...\n");
 
     using namespace fpv::aero;
     const std::string uiuc_dir = FindUiucVol2Dir();
@@ -270,7 +271,7 @@ void TestUiucPropValidation() {
 // Test 3: BEMT AVX-512 vs AVX2 vs Scalar Parity & Turtle Mode Reverse Thrust
 // ============================================================================
 void TestBemtSimdAndTurtleMode() {
-    std::printf("[3/8] Testing BEMT SIMD Parity (Intact & Chipped) & Turtle Mode...\n");
+    std::printf("[3/14] Testing BEMT SIMD Parity (Intact & Chipped) & Turtle Mode...\n");
 
     using namespace fpv::aero;
     const fpv::SimPresetParams p51 = fpv::MakePreset51InchFreestyle();
@@ -322,7 +323,7 @@ void TestBemtSimdAndTurtleMode() {
 // Test 4: Shrouded Whoop Bellmouth Lip Suction & Crosswind Pitch-Up
 // ============================================================================
 void TestShroudedDuctAero() {
-    std::printf("[4/8] Testing Shrouded Whoop Duct Bellmouth Suction & Pitch-Up...\n");
+    std::printf("[4/14] Testing Shrouded Whoop Duct Bellmouth Suction & Pitch-Up...\n");
 
     using namespace fpv::aero;
     const fpv::SimPresetParams whoop = fpv::MakePresetWhoop65mm(false);
@@ -354,7 +355,7 @@ void TestShroudedDuctAero() {
 // Test 5: 1S BT2.0 vs Legacy PH2.0 Battery Sag Delta & Regenerative Braking
 // ============================================================================
 void TestPowertrainSagAndRegen() {
-    std::printf("[5/8] Testing 1S BT2.0 vs PH2.0 2-RC Battery Sag & ESC Regen Braking...\n");
+    std::printf("[5/14] Testing 1S BT2.0 vs PH2.0 2-RC Battery Sag & ESC Regen Braking...\n");
 
     using namespace fpv::aero;
     const BatteryParams bt20 = MakeBatteryPreset(fpv::BatteryPresetClass::Whoop1S_LiHV_BT20);
@@ -430,7 +431,7 @@ void TestPowertrainSagAndRegen() {
 // Test 6: __mmask16 Chipped Blade -> 1P Gyro Vibration Spike + 8kHz / 3.2kHz Cadence
 // ============================================================================
 void TestChippedBladeGyroSpikeAndImuRates() {
-    std::printf("[6/8] Testing __mmask16 Chipped Blade 1P Gyro Spike & 8kHz/3.2kHz IMU Cadence...\n");
+    std::printf("[6/14] Testing __mmask16 Chipped Blade 1P Gyro Spike & 8kHz/3.2kHz IMU Cadence...\n");
 
     using namespace fpv::aero;
     const fpv::SimPresetParams p51 = fpv::MakePreset51InchFreestyle();
@@ -517,7 +518,7 @@ void TestChippedBladeGyroSpikeAndImuRates() {
 // Test 7: 64 kHz Sub-Step Latency Benchmark (< 1.8 us/pass on Zen 5 AVX-512)
 // ============================================================================
 void TestLatencyBenchmark() {
-    std::printf("[7/8] Benchmarking 64 kHz Full Quad Physics Pass Latency (%s)...\n",
+    std::printf("[7/14] Benchmarking 64 kHz Full Quad Physics Pass Latency (%s)...\n",
                 fpv::aero::GetActiveSimdBackendName());
 
     using namespace fpv::aero;
@@ -590,7 +591,7 @@ void TestLatencyBenchmark() {
 // Test 8: Farassat Formulation 1A Doppler Shift & 48 kHz Stereo Audio Output
 // ============================================================================
 void TestFarassat1ADopplerAndStereo() {
-    std::printf("[8/8] Testing Farassat 1A Flyby Doppler Shift & 48 kHz Stereo Audio (%s)...\n",
+    std::printf("[8/14] Testing Farassat 1A Flyby Doppler Shift & 48 kHz Stereo Audio (%s)...\n",
                 fpv::audio::GetFarassatSimdBackendName());
 
     using namespace fpv::aero;
@@ -736,6 +737,551 @@ void TestFarassat1ADopplerAndStereo() {
                 f_app, f_rec, f_app - f_rec, rms_L, rms_R, pushed);
 }
 
+// ============================================================================
+// Test 9: True 3D Bidirectional Reverse-Spin Physics, Powertrain & SIMD Parity
+// ============================================================================
+void Test3DReverseSpinEquilibrium() {
+    std::printf("[9/14] Testing 3D Bidirectional Reverse-Spin Physics, Powertrain & SIMD Parity...\n");
+
+    using namespace fpv::aero;
+    const fpv::SimPresetParams p51 = fpv::MakePreset51InchFreestyle();
+
+    // 9A. Direct SIMD vs Scalar parity in reverse spin (omega_eff < 0, chipped & intact)
+    {
+        BladeSpanSoA s_sc{}, s_ac{};
+        InitBladeSpanFromPreset(s_sc, p51);
+        ApplyBladeDamageMask(s_sc, 0, 0x3FFFu); // Chip outer 2 stations
+        s_ac = s_sc;
+        float t_sc = 0, q_sc = 0, ft_sc = 0, mf_sc = 0;
+        float t_ac = 0, q_ac = 0, ft_ac = 0, mf_ac = 0;
+        for (int step = 0; step < 64; ++step) {
+            StepBladeBEMT_Scalar(s_sc, 0, -1800.0f, -2.5f, 1.5f, -0.4f, 5.0f,
+                                 fpv::kAirDensitySeaLevel, fpv::kAirDynViscosity,
+                                 static_cast<float>(fpv::kMasterPhysicsDt), t_sc, q_sc, ft_sc, mf_sc);
+            StepBladeBEMT(s_ac, 0, -1800.0f, -2.5f, 1.5f, -0.4f, 5.0f,
+                          fpv::kAirDensitySeaLevel, fpv::kAirDynViscosity,
+                          static_cast<float>(fpv::kMasterPhysicsDt), t_ac, q_ac, ft_ac, mf_ac);
+        }
+        CHECK(t_ac < -0.5f && q_ac < -0.002f, "Reverse spin blade must produce T<0 (%.3f) and Q<0 (%.5f)", t_ac, q_ac);
+        CHECK(std::fabs(t_ac - t_sc) < 1e-4f, "Reverse BEMT %s vs Scalar dT=%.2e", GetActiveSimdBackendName(), std::fabs(t_ac - t_sc));
+        CHECK(std::fabs(q_ac - q_sc) < 1e-5f, "Reverse BEMT %s vs Scalar dQ=%.2e", GetActiveSimdBackendName(), std::fabs(q_ac - q_sc));
+        CHECK(std::fabs(mf_ac - mf_sc) < 1e-5f, "Reverse BEMT %s vs Scalar dMf=%.2e", GetActiveSimdBackendName(), std::fabs(mf_ac - mf_sc));
+    }
+
+    // 9B. Steady reverse-spin efficiency & positive CP across all 3 drone classes
+    {
+        const fpv::SimPresetParams presets[3] = {
+            p51, fpv::MakePreset35InchFreestyle(), fpv::MakePresetWhoop65mm(false)
+        };
+        const float rpms[3] = {15000.0f, 18000.0f, 32000.0f};
+        for (int k = 0; k < 3; ++k) {
+            BladeSpanSoA s{};
+            InitBladeSpanFromPreset(s, presets[k]);
+            const auto fwd = SolveSteadyRotorBEMT(s, +rpms[k], 0.0f);
+            const auto rev = SolveSteadyRotorBEMT(s, -rpms[k], 0.0f);
+            const float eff = std::fabs(rev.thrust_n) / std::max(fwd.thrust_n, 1e-6f);
+            CHECK(rev.thrust_n < 0.0f && rev.torque_nm < 0.0f, "%s reverse T=%.3f Q=%.5f must be negative",
+                  presets[k].name, rev.thrust_n, rev.torque_nm);
+            CHECK(rev.cp > 0.02f && rev.power_w > 0.0f, "%s reverse CP=%.4f P=%.2f W must be positive",
+                  presets[k].name, rev.cp, rev.power_w);
+            CHECK(eff > 0.62f && eff < 0.84f, "%s reverse thrust ratio=%.3f (expected ~0.72-0.78)", presets[k].name, eff);
+        }
+    }
+
+    // 9C. Coupled 64 kHz BEMT + Powertrain equilibrium at u = -0.30, -0.50, -0.80 + yaw reaction sign + reversal
+    {
+        auto eng = std::make_unique<QuadPhysicsEngine64kHz>();
+        InitQuadPhysicsEngine(*eng, p51, {0.0, 0.0, 20.0}, 0.90);
+        const float u_fwd[4] = {+0.50f, +0.50f, +0.50f, +0.50f};
+        const float u_rev[4] = {-0.50f, -0.50f, -0.50f, -0.50f};
+        fpv::AeroFeedbackPacket fb_fwd{}, fb_rev{};
+
+        for (int i = 0; i < 24000; ++i) {
+            eng->state.pos_world_m = {0.0, 0.0, 20.0};
+            eng->state.vel_world_mps = {0.0, 0.0, 0.0};
+            eng->state.orientation = fpv::Quatd::Identity();
+            eng->state.omega_body_rad_s = {0.0, 0.0, 0.0};
+            fb_fwd = StepQuadSubstep64kHz(*eng, u_fwd, {0.0f, 0.0f, 0.0f});
+        }
+        const float q0_fwd  = eng->state.rotors.torque_nm[0];
+        const float mz0_fwd = -static_cast<float>(eng->powertrain.spin_dir[0]) * q0_fwd;
+
+        // Abrupt mid-air 3D thrust reversal (+0.50 -> -0.50)
+        int cross_step = -1;
+        for (int i = 0; i < 32000; ++i) {
+            eng->state.pos_world_m = {0.0, 0.0, 20.0};
+            eng->state.vel_world_mps = {0.0, 0.0, 0.0};
+            eng->state.orientation = fpv::Quatd::Identity();
+            eng->state.omega_body_rad_s = {0.0, 0.0, 0.0};
+            fb_rev = StepQuadSubstep64kHz(*eng, u_rev, {0.0f, 0.0f, 0.0f});
+            if (cross_step < 0 && eng->powertrain.omega_mag_rad_s[0] < 0.0) cross_step = i;
+        }
+        const double om_rev  = eng->powertrain.omega_mag_rad_s[0];
+        const double q0_rev  = eng->state.rotors.torque_nm[0];
+        const double tau_rev = eng->powertrain.motor_torque_nm[0];
+        const float  mz0_rev = -static_cast<float>(eng->powertrain.spin_dir[0]) * static_cast<float>(q0_rev);
+
+        CHECK(cross_step > 0 && cross_step < 12000, "3D reversal zero-crossing took %d ticks", cross_step);
+        CHECK(om_rev < -1800.0 && om_rev > -2800.0, "Reverse -0.50 equilibrium omega=%.1f rad/s", om_rev);
+        CHECK(fb_rev.total_thrust_n < -18.0f && std::fabs(fb_rev.total_thrust_n) < fb_fwd.total_thrust_n,
+              "Reverse thrust=%.2f N vs fwd=%.2f N", fb_rev.total_thrust_n, fb_fwd.total_thrust_n);
+        CHECK(q0_rev < -0.04, "Reverse aero_torque_nm=%.5f must oppose negative omega", q0_rev);
+        CHECK(std::fabs(tau_rev - q0_rev) < 0.003, "Reverse powertrain equilibrium |tau_em - Q|=%.5f Nm",
+              std::fabs(tau_rev - q0_rev));
+        CHECK(mz0_fwd < 0.0f && mz0_rev > 0.0f, "Motor 0 (CCW) yaw reaction torque must flip sign: fwd=%.5f rev=%.5f",
+              mz0_fwd, mz0_rev);
+        CHECK(fb_rev.ibat_a > 15.0f && std::isfinite(fb_rev.vbat_sag_v), "Reverse pack current=%.2f A", fb_rev.ibat_a);
+
+        // Decelerate reverse spin (-0.50 -> -0.10) -> must regenerate power into battery!
+        const double u_brake[4] = {-0.10, -0.10, -0.10, -0.10};
+        const double q_hold[4]  = {q0_rev, q0_rev, q0_rev, q0_rev};
+        const double j_hold[4]  = {2.0e-5, 2.0e-5, 2.0e-5, 2.0e-5};
+        double peak_rev_regen = 0.0;
+        for (int i = 0; i < 640; ++i) {
+            const auto pt_o = StepPowertrain64kHz(eng->powertrain, eng->battery, eng->motor_esc,
+                                                  u_brake, q_hold, j_hold, fpv::kMasterPhysicsDt);
+            peak_rev_regen = std::max(peak_rev_regen, pt_o.regen_power_w);
+        }
+        CHECK(peak_rev_regen > 25.0, "3D reverse active braking should regenerate power, peak=%.1f W", peak_rev_regen);
+
+        std::printf("  [OK] 3D reverse (-0.50): om=%.0f rad/s, T=%.2f N, Q=%.5f Nm, Mz=%.5f->+%.5f Nm, rev_regen=%.1f W\n",
+                    om_rev, fb_rev.total_thrust_n, q0_rev, mz0_fwd, mz0_rev, peak_rev_regen);
+    }
+}
+
+// ============================================================================
+// Test 10: Vortex Ring State (VRS) & Split-S Propwash Wobble Realism
+// ============================================================================
+void TestVrsPropwashRealism() {
+    std::printf("[10/14] Testing Johnson/Leishman VRS & Split-S Propwash Wobble (%s vs Scalar)...\n",
+                fpv::aero::GetActiveSimdBackendName());
+
+    using namespace fpv::aero;
+    const fpv::SimPresetParams p51 = fpv::MakePreset51InchFreestyle();
+    const float om = 14000.0f / 60.0f * fpv::kTwoPiF;
+    const float dt = static_cast<float>(fpv::kMasterPhysicsDt);
+
+    auto run_descent = [&](float vx, float vz, double& out_mean_T, double& out_std_T,
+                           double& out_mean_vi, float& out_vrs_i) {
+        BladeSpanSoA s{};
+        InitBladeSpanFromPreset(s, p51);
+        float psi = 0.0f;
+        double sum_T = 0.0, sum_T2 = 0.0, sum_vi = 0.0;
+        int cnt = 0;
+        for (int step = 0; step < 32000; ++step) {
+            psi = std::fmod(psi + om * dt, fpv::kTwoPiF);
+            const auto ro = StepRotorBEMT(s, +1, om, psi, {vx, 0.0f, vz}, {0.0f, 0.0f, 0.0f}, nullptr,
+                                          fpv::kAirDensitySeaLevel, fpv::kAirDynViscosity, dt);
+            CHECK(std::isfinite(ro.thrust_n) && std::isfinite(ro.torque_aero_nm) && std::isfinite(ro.mean_v_ind_mps),
+                  "Non-finite VRS output at step %d (vx=%.1f vz=%.1f)", step, vx, vz);
+            if (step >= 16000) {
+                sum_T  += ro.thrust_n;
+                sum_T2 += static_cast<double>(ro.thrust_n) * ro.thrust_n;
+                sum_vi += ro.mean_v_ind_mps;
+                ++cnt;
+            }
+        }
+        out_mean_T  = sum_T / cnt;
+        out_std_T   = std::sqrt(std::max(0.0, sum_T2 / cnt - out_mean_T * out_mean_T));
+        out_mean_vi = sum_vi / cnt;
+        out_vrs_i   = s.vrs_intensity;
+    };
+
+    double t_hov = 0, std_hov = 0, vi_hov = 0; float vrs_hov = 0;
+    double t_vrs = 0, std_vrs = 0, vi_vrs = 0; float vrs_vrs = 0;
+    double t_esc = 0, std_esc = 0, vi_esc = 0; float vrs_esc = 0;
+    double t_wbs = 0, std_wbs = 0, vi_wbs = 0; float vrs_wbs = 0;
+
+    run_descent(0.0f,   0.0f, t_hov, std_hov, vi_hov, vrs_hov);
+    run_descent(0.0f, -10.0f, t_vrs, std_vrs, vi_vrs, vrs_vrs); // vc/vh ~= -1.0 (heart of VRS)
+    run_descent(12.0f,-10.0f, t_esc, std_esc, vi_esc, vrs_esc); // Forward escape slide out of VRS
+    run_descent(0.0f, -22.0f, t_wbs, std_wbs, vi_wbs, vrs_wbs); // Windmill exit (vc/vh < -2.0)
+
+    CHECK(vrs_hov < 1e-4f && std_hov < 1e-3, "Hover must have zero VRS wobble: vrs=%.4f std=%.5f", vrs_hov, std_hov);
+    CHECK(vrs_vrs > 0.85f, "Vertical descent vc/vh=-1.0 must activate VRS: intensity=%.3f", vrs_vrs);
+    CHECK(vi_vrs > vi_hov * 1.65, "VRS induced velocity must surge: vi_vrs=%.2f vs vi_hov=%.2f", vi_vrs, vi_hov);
+    CHECK(t_vrs < t_hov * 0.96, "VRS settling-with-power must drop mean thrust: T_vrs=%.3f vs T_hov=%.3f", t_vrs, t_hov);
+    CHECK(std_vrs > 0.08, "VRS vortex shedding must trigger propwash thrust oscillation: std=%.4f N", std_vrs);
+    CHECK(vrs_esc < 0.05f && std_esc < std_vrs * 0.25,
+          "Edgewise escape (12 m/s) must attenuate VRS: vrs=%.3f std=%.4f", vrs_esc, std_esc);
+    CHECK(vrs_wbs < 0.05f && std_wbs < 0.01, "Deep windmill exit must settle: vrs=%.3f std=%.4f", vrs_wbs, std_wbs);
+
+    // Direct SIMD vs Scalar numerical parity inside deep VRS (-10 m/s descent)
+    BladeSpanSoA s_sc{}, s_ac{};
+    InitBladeSpanFromPreset(s_sc, p51);
+    s_sc.blade_vrs_dv = 1.8f;
+    s_ac = s_sc;
+    float t_sc = 0, q_sc = 0, ft_sc = 0, mf_sc = 0;
+    float t_ac = 0, q_ac = 0, ft_ac = 0, mf_ac = 0;
+    for (int step = 0; step < 128; ++step) {
+        StepBladeBEMT_Scalar(s_sc, 0, om, 0.0f, -10.0f, 0.0f, 0.0f,
+                             fpv::kAirDensitySeaLevel, fpv::kAirDynViscosity, dt, t_sc, q_sc, ft_sc, mf_sc);
+        StepBladeBEMT(s_ac, 0, om, 0.0f, -10.0f, 0.0f, 0.0f,
+                      fpv::kAirDensitySeaLevel, fpv::kAirDynViscosity, dt, t_ac, q_ac, ft_ac, mf_ac);
+    }
+    float max_vi_diff = 0.0f;
+    for (int i = 0; i < kStations; ++i) {
+        max_vi_diff = std::max(max_vi_diff, std::fabs(s_ac.v_ind[0][i] - s_sc.v_ind[0][i]));
+    }
+    CHECK(std::fabs(t_ac - t_sc) < 1e-4f, "VRS %s vs Scalar dT=%.2e", GetActiveSimdBackendName(), std::fabs(t_ac - t_sc));
+    CHECK(std::fabs(q_ac - q_sc) < 1e-5f, "VRS %s vs Scalar dQ=%.2e", GetActiveSimdBackendName(), std::fabs(q_ac - q_sc));
+    CHECK(max_vi_diff < 1e-4f, "VRS %s vs Scalar dv_ind=%.2e", GetActiveSimdBackendName(), max_vi_diff);
+
+    std::printf("  [OK] VRS @-10m/s: T=%.3f->%.3f N (std=%.3f N), vi=%.2f->%.2f m/s, escape_std=%.4f N, %s parity=%.2e\n",
+                t_hov, t_vrs, std_vrs, vi_hov, vi_vrs, std_esc, GetActiveSimdBackendName(), max_vi_diff);
+}
+
+// ============================================================================
+// Test 11: High-Speed Forward Flight Realism (ETL, H-Force & Flapping Blowback)
+// ============================================================================
+void TestHighSpeedForwardFlight() {
+    std::printf("[11/14] Testing High-Speed Forward Flight (15-45 m/s ETL, H-Force & Blowback)...\n");
+
+    using namespace fpv::aero;
+    const fpv::SimPresetParams p51 = fpv::MakePreset51InchFreestyle();
+    const float om = 16000.0f / 60.0f * fpv::kTwoPiF;
+    const float dt = static_cast<float>(fpv::kMasterPhysicsDt);
+
+    struct FwdMetrics { double T, Fx, My, vi, beta_f_deg, beta_r_deg; };
+    auto run_fwd = [&](float vx) -> FwdMetrics {
+        BladeSpanSoA s{};
+        InitBladeSpanFromPreset(s, p51);
+        float psi = 0.0f;
+        double sT = 0, sFx = 0, sMy = 0, sVi = 0, sBf = 0, sBr = 0;
+        int cnt = 0, cf = 0, cr = 0;
+        for (int step = 0; step < 24000; ++step) {
+            psi = std::fmod(psi + om * dt, fpv::kTwoPiF);
+            const auto ro = StepRotorBEMT(s, +1, om, psi, {vx, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, nullptr,
+                                          fpv::kAirDensitySeaLevel, fpv::kAirDynViscosity, dt);
+            if (step >= 12000) {
+                sT  += ro.thrust_n;
+                sFx += ro.hub_force_body_n.x;
+                sMy += ro.hub_moment_body_nm.y;
+                sVi += ro.mean_v_ind_mps;
+                if (std::cos(psi) > 0.95f)  { sBf += s.beta[0]; ++cf; }
+                if (std::cos(psi) < -0.95f) { sBr += s.beta[0]; ++cr; }
+                ++cnt;
+            }
+        }
+        return {
+            sT / cnt, sFx / cnt, sMy / cnt, sVi / cnt,
+            (cf ? sBf / cf : 0.0) * (180.0 / fpv::kPi),
+            (cr ? sBr / cr : 0.0) * (180.0 / fpv::kPi)
+        };
+    };
+
+    const auto m0  = run_fwd(0.0f);
+    const auto m15 = run_fwd(15.0f);
+    const auto m30 = run_fwd(30.0f);
+    const auto m45 = run_fwd(45.0f);
+
+    // Effective Translational Lift (ETL): induced inflow drops, thrust climbs cleanly
+    CHECK(m15.vi < m0.vi * 0.78 && m45.vi < m15.vi * 0.60,
+          "ETL inflow drop: vi(0)=%.2f, vi(15)=%.2f, vi(45)=%.2f", m0.vi, m15.vi, m45.vi);
+    CHECK(m15.T > m0.T * 1.08 && m45.T > m15.T,
+          "ETL thrust rise: T(0)=%.2f, T(15)=%.2f, T(45)=%.2f", m0.T, m15.T, m45.T);
+    // H-force + flapping tilt drag strictly opposes +X motion and increases monotonically
+    CHECK(m15.Fx < -0.15 && m30.Fx < m15.Fx && m45.Fx < m30.Fx,
+          "H-force drag must grow with speed: Fx(15)=%.3f, Fx(30)=%.3f, Fx(45)=%.3f", m15.Fx, m30.Fx, m45.Fx);
+    // Flapping blowback: front blade flaps higher than rear, nose-up hub moment (My < 0 in FLU)
+    CHECK(m30.beta_f_deg > m30.beta_r_deg + 1.2 && m45.beta_f_deg > m45.beta_r_deg + 2.0,
+          "Blowback flapping asymmetry @45m/s: front=%.2f deg vs rear=%.2f deg", m45.beta_f_deg, m45.beta_r_deg);
+    CHECK(m15.My < -0.005 && m30.My < -0.005 && m45.My < -0.005,
+          "Forward-flight blowback pitch moment must be nose-up (My<0 in FLU): My(15)=%.5f My(30)=%.5f My(45)=%.5f",
+          m15.My, m30.My, m45.My);
+
+    // SIMD vs Scalar parity under forward-flight inflow skew
+    BladeSpanSoA s_sc{}, s_ac{};
+    InitBladeSpanFromPreset(s_sc, p51);
+    s_sc.blade_skew_slope = -8.5f;
+    s_ac = s_sc;
+    float t_sc = 0, q_sc = 0, ft_sc = 0, mf_sc = 0;
+    float t_ac = 0, q_ac = 0, ft_ac = 0, mf_ac = 0;
+    for (int step = 0; step < 64; ++step) {
+        StepBladeBEMT_Scalar(s_sc, 0, om, 30.0f, 0.0f, 0.0f, 30.0f,
+                             fpv::kAirDensitySeaLevel, fpv::kAirDynViscosity, dt, t_sc, q_sc, ft_sc, mf_sc);
+        StepBladeBEMT(s_ac, 0, om, 30.0f, 0.0f, 0.0f, 30.0f,
+                      fpv::kAirDensitySeaLevel, fpv::kAirDynViscosity, dt, t_ac, q_ac, ft_ac, mf_ac);
+    }
+    CHECK(std::fabs(t_ac - t_sc) < 1e-4f && std::fabs(mf_ac - mf_sc) < 1e-4f,
+          "Forward-skew %s vs Scalar mismatch: dT=%.2e dMf=%.2e",
+          GetActiveSimdBackendName(), std::fabs(t_ac - t_sc), std::fabs(mf_ac - mf_sc));
+
+    std::printf("  [OK] Fwd 0->45m/s: T=%.2f->%.2f N, vi=%.1f->%.1f m/s, H_Fx=%.3f N, My=%.5f Nm, beta=%.2f/%.2f deg\n",
+                m0.T, m45.T, m0.vi, m45.vi, m45.Fx, m45.My, m45.beta_f_deg, m45.beta_r_deg);
+}
+
+// ============================================================================
+// Test 12: Ground Contact, Skid Friction, Resting Uprighting & Liftoff
+// ============================================================================
+void TestGroundContactAndLanding() {
+    std::printf("[12/14] Testing Ground Contact Restitution, Skid Friction & Resting Uprighting...\n");
+
+    using namespace fpv::aero;
+    const fpv::SimPresetParams p51 = fpv::MakePreset51InchFreestyle();
+    const float zero_thr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const fpv::Vec3f zero_wind{0.0f, 0.0f, 0.0f};
+
+    // 12A. Angled sliding landing from 1.0 m -> smooth bounce decay, Coulomb skid stop, skid uprighting
+    {
+        auto eng = std::make_unique<QuadPhysicsEngine64kHz>();
+        InitQuadPhysicsEngine(*eng, p51, {0.0, 0.0, 1.0}, 0.90);
+        eng->enable_ground_plane = true;
+        eng->ground_z_m          = 0.0;
+        eng->state.vel_world_mps = {3.0, 0.0, -1.5};
+        const double tilt = 22.0 * (fpv::kPi / 180.0);
+        eng->state.orientation      = {std::cos(0.5 * tilt), std::sin(0.5 * tilt), 0.0, 0.0};
+        eng->state.omega_body_rad_s = {2.0, -1.5, 1.0};
+
+        double min_z = 10.0;
+        int bounce_count = 0;
+        bool was_on_ground = false;
+        for (int i = 0; i < 64000 * 2; ++i) {
+            StepQuadSubstep64kHz(*eng, zero_thr, zero_wind);
+            min_z = std::min(min_z, eng->state.pos_world_m.z);
+            const bool on_g = (eng->state.pos_world_m.z <= 1e-4);
+            if (on_g && !was_on_ground) ++bounce_count;
+            was_on_ground = on_g;
+        }
+        const fpv::Vec3d up_w = eng->state.orientation.rotate({0.0, 0.0, 1.0});
+        const double v_xy     = std::hypot(eng->state.vel_world_mps.x, eng->state.vel_world_mps.y);
+        const double w_mag    = eng->state.omega_body_rad_s.length();
+
+        CHECK(min_z >= -1e-6, "Quad clipped below ground plane: min_z=%.6f", min_z);
+        CHECK(bounce_count >= 1 && bounce_count <= 4, "Landing should settle cleanly without bounce chatter (bounces=%d)", bounce_count);
+        CHECK(eng->state.pos_world_m.x > 0.40 && eng->state.pos_world_m.x < 2.20,
+              "Coulomb skid distance=%.3f m (expected realistic 0.4..2.2 m, no ice skating)", eng->state.pos_world_m.x);
+        CHECK(v_xy < 0.01 && std::fabs(eng->state.vel_world_mps.z) < 0.01, "Should rest cleanly: v_xy=%.4f vz=%.4f",
+              v_xy, eng->state.vel_world_mps.z);
+        CHECK(up_w.z > 0.995 && w_mag < 0.05, "Should upright onto skids without wobble: up.z=%.4f |w|=%.4f", up_w.z, w_mag);
+
+        // 12B. Clean takeoff from resting ground contact (zero ground stickiness)
+        const float takeoff_thr[4] = {0.45f, 0.45f, 0.45f, 0.45f};
+        for (int i = 0; i < 16000; ++i) StepQuadSubstep64kHz(*eng, takeoff_thr, zero_wind);
+        CHECK(eng->state.pos_world_m.z > 0.30 && eng->state.vel_world_mps.z > 1.0,
+              "Takeoff from ground failed: z=%.3f m vz=%.3f m/s",
+              eng->state.pos_world_m.z, eng->state.vel_world_mps.z);
+    }
+
+    // 12C. Crashed inverted landing (160 deg roll) -> settles flat on top-plate (does NOT self-flip upright)
+    {
+        auto eng = std::make_unique<QuadPhysicsEngine64kHz>();
+        InitQuadPhysicsEngine(*eng, p51, {0.0, 0.0, 0.4}, 0.90);
+        eng->enable_ground_plane = true;
+        eng->ground_z_m          = 0.0;
+        const double inv_tilt = 160.0 * (fpv::kPi / 180.0);
+        eng->state.orientation = {std::cos(0.5 * inv_tilt), std::sin(0.5 * inv_tilt), 0.0, 0.0};
+        for (int i = 0; i < 64000 * 2; ++i) StepQuadSubstep64kHz(*eng, zero_thr, zero_wind);
+        const fpv::Vec3d up_w = eng->state.orientation.rotate({0.0, 0.0, 1.0});
+        CHECK(up_w.z < -0.98 && eng->state.omega_body_rad_s.length() < 0.05,
+              "Inverted crash should settle flat on top-plate: up.z=%.4f", up_w.z);
+    }
+
+    std::printf("  [OK] Ground contact: bounded restitution, Coulomb skid stop, skid uprighting, inverted rest & clean liftoff\n");
+}
+
+// ============================================================================
+// Test 13: Onboard Farassat 1A Continuity, Propwash Bark, Balance & NaN Guards
+// ============================================================================
+void TestFarassatOnboardContinuityAndBark() {
+    std::printf("[13/14] Testing Farassat 1A Onboard Mic Balance, Bark, Continuity & NaN Guards...\n");
+
+    using namespace fpv::aero;
+    using namespace fpv::audio;
+    const fpv::SimPresetParams p51 = fpv::MakePreset51InchFreestyle();
+
+    auto run_onboard = [&](float thr_u, float vz_mps, bool core14_burst, bool teleport,
+                           double& out_rms, double& out_peak, double& out_max_step,
+                           double& out_mean, float& out_bark) {
+        auto eng = std::make_unique<QuadPhysicsEngine64kHz>();
+        InitQuadPhysicsEngine(*eng, p51, {0.0, 0.0, 20.0}, 0.90);
+        const float thr[4] = {thr_u, thr_u, thr_u, thr_u};
+        for (int i = 0; i < 20000; ++i) {
+            eng->state.pos_world_m = {0.0, 0.0, 20.0};
+            eng->state.vel_world_mps = {0.0, 0.0, vz_mps};
+            eng->state.orientation = fpv::Quatd::Identity();
+            eng->state.omega_body_rad_s = {0.0, 0.0, 0.0};
+            StepQuadSubstep64kHz(*eng, thr, {0.0f, 0.0f, 0.0f});
+        }
+        auto synth = std::make_unique<Farassat1ASynthesizer>();
+        InitFarassat1A(*synth);
+        std::vector<float> lr;
+        float chunk[1024];
+        double x_off = 0.0;
+        for (int i = 0; i < 16000; ++i) {
+            if (teleport && i == 8000) x_off = 50.0;
+            eng->state.pos_world_m = {x_off, 0.0, 20.0};
+            eng->state.vel_world_mps = {0.0, 0.0, vz_mps};
+            eng->state.orientation = fpv::Quatd::Identity();
+            eng->state.omega_body_rad_s = {0.0, 0.0, 0.0};
+            StepQuadSubstep64kHz(*eng, thr, {0.0f, 0.0f, 0.0f});
+
+            ObserverPose obs{};
+            obs.pos_world_m     = {x_off - 0.65, 0.0, 20.0};
+            obs.right_dir_world = {0.0, -1.0, 0.0};
+            obs.ground_z_m      = 0.0;
+
+            if (!core14_burst) {
+                fpv::DroneState6DOF st_a = eng->state;
+                st_a.vel_world_mps = {0.0, 0.0, 0.0};
+                StepFarassat1A_64kHz(*synth, st_a, eng->preset, eng->rotors, obs);
+            } else if ((i & 7) == 7) {
+                fpv::DroneState6DOF sub = eng->state;
+                sub.vel_world_mps = {0.0, 0.0, 0.0};
+                const double end_psi[4] = {
+                    eng->state.rotors.azimuth_rad[0], eng->state.rotors.azimuth_rad[1],
+                    eng->state.rotors.azimuth_rad[2], eng->state.rotors.azimuth_rad[3]
+                };
+                for (int r = 0; r < 8; ++r) {
+                    const double bdt = static_cast<double>(7 - r) * fpv::kMasterPhysicsDt;
+                    for (int m = 0; m < 4; ++m) {
+                        double psi = std::fmod(end_psi[m] - static_cast<double>(eng->state.rotors.omega_rad_s[m]) * bdt, fpv::kTwoPi);
+                        if (psi < 0.0) psi += fpv::kTwoPi;
+                        sub.rotors.azimuth_rad[m] = static_cast<float>(psi);
+                    }
+                    StepFarassat1A_64kHz(*synth, sub, eng->preset, eng->rotors, obs);
+                }
+            }
+            if ((i & 255) == 255) {
+                const std::size_t got = FarassatReadStereo48kHz(*synth, chunk, 512u);
+                lr.insert(lr.end(), chunk, chunk + got * 2u);
+            }
+        }
+        const std::size_t nf = lr.size() / 2u;
+        const std::size_t i0 = nf / 4u;
+        double sum = 0.0, sq = 0.0, pk = 0.0, ms = 0.0;
+        for (std::size_t k = i0; k < nf; ++k) {
+            const float L = lr[2u * k];
+            const float R = lr[2u * k + 1u];
+            CHECK(std::isfinite(L) && std::isfinite(R) && std::fabs(L) <= 1.0f && std::fabs(R) <= 1.0f,
+                  "Audio sample out of bounds at %zu", k);
+            sum += L;
+            sq  += static_cast<double>(L) * L;
+            pk   = std::max(pk, static_cast<double>(std::fabs(L)));
+            if (k > i0) ms = std::max(ms, static_cast<double>(std::fabs(L - lr[2u * (k - 1u)])));
+        }
+        const double n = static_cast<double>(nf - i0);
+        out_mean     = sum / n;
+        out_rms      = std::sqrt(sq / n);
+        out_peak     = pk;
+        out_max_step = ms;
+        out_bark     = synth->bark_env[0];
+        CHECK(synth->total_splats_dropped == 0ULL, "Onboard Farassat dropped %llu splats",
+              static_cast<unsigned long long>(synth->total_splats_dropped));
+    };
+
+    double rms_h = 0, pk_h = 0, ms_h = 0, mean_h = 0; float bark_h = 0;
+    double rms_b = 0, pk_b = 0, ms_b = 0, mean_b = 0; float bark_b = 0;
+    double rms_t = 0, pk_t = 0, ms_t = 0, mean_t = 0; float bark_t = 0;
+    double rms_v = 0, pk_v = 0, ms_v = 0, mean_v = 0; float bark_v = 0;
+    double rms_p = 0, pk_p = 0, ms_p = 0, mean_p = 0; float bark_p = 0;
+
+    run_onboard(0.23f,  0.0f, false, false, rms_h, pk_h, ms_h, mean_h, bark_h);
+    run_onboard(0.23f,  0.0f, true,  false, rms_b, pk_b, ms_b, mean_b, bark_b);
+    run_onboard(0.23f,  0.0f, false, true,  rms_t, pk_t, ms_t, mean_t, bark_t);
+    run_onboard(0.23f, -7.5f, false, false, rms_v, pk_v, ms_v, mean_v, bark_v);
+    run_onboard(0.80f,  0.0f, false, false, rms_p, pk_p, ms_p, mean_p, bark_p);
+
+    CHECK(rms_h > 0.05 && rms_h < 0.35, "Hover onboard RMS=%.4f (expected audible 0.05..0.35)", rms_h);
+    CHECK(std::fabs(mean_h) < 0.005 && std::fabs(mean_v) < 0.005 && std::fabs(mean_p) < 0.005,
+          "Zero DC drift check failed: hover=%.5f vrs=%.5f punch=%.5f", mean_h, mean_v, mean_p);
+    CHECK(std::fabs(rms_b - rms_h) < 0.01 && ms_b < 0.15,
+          "Core 14 8x-burst must match continuous without clicks: rms=%.4f vs %.4f max_step=%.4f", rms_b, rms_h, ms_b);
+    CHECK(std::fabs(pk_t - pk_h) < 0.05 && ms_t < 0.15,
+          "50m Respawn/Rewind teleport must stay click-free: pk=%.4f vs %.4f max_step=%.4f", pk_t, pk_h, ms_t);
+    CHECK(bark_v > 0.5f && rms_v > rms_h * 1.15 && pk_v > pk_h * 1.4,
+          "VRS propwash bark must boost audio: bark=%.2f rms=%.4f->%.4f pk=%.4f->%.4f", bark_v, rms_h, rms_v, pk_h, pk_v);
+    CHECK(rms_p > rms_h * 2.5, "Punchout RMS=%.4f must rise strongly above hover=%.4f", rms_p, rms_h);
+
+    // NaN/Inf guard sweep across Polar, BEMT, Duct, and Powertrain
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        alignas(64) float a16[16]{}, re16[16]{}, cl[16]{}, cd[16]{}, cm[16]{};
+        for (int i = 0; i < 16; ++i) {
+            a16[i]  = (i % 3 == 0) ? qnan : ((i % 3 == 1) ? pinf : -pinf);
+            re16[i] = (i % 2 == 0) ? qnan : -1000.0f;
+        }
+        EvalAirfoilPolar360_Batch16(a16, re16, MakePolarPreset(PolarPresetId::Triblade51In), cl, cd, cm);
+        for (int i = 0; i < 16; ++i) {
+            CHECK(std::isfinite(cl[i]) && std::isfinite(cd[i]) && std::isfinite(cm[i]),
+                  "Polar NaN guard failed at lane %d", i);
+        }
+        BladeSpanSoA sb{};
+        InitBladeSpanFromPreset(sb, p51);
+        float t = 0, q = 0, ft = 0, mf = 0;
+        StepBladeBEMT(sb, 0, qnan, pinf, -pinf, qnan, qnan, qnan, qnan, qnan, t, q, ft, mf);
+        CHECK(std::isfinite(t) && std::isfinite(q) && std::isfinite(ft) && std::isfinite(mf),
+              "StepBladeBEMT NaN guard failed");
+
+        const DuctAeroOutput da = EvalShroudedDuctAero(
+            MakeDuctParamsFromPreset(fpv::MakePresetWhoop65mm(false)), qnan, pinf, qnan, {qnan, pinf, -pinf}, qnan);
+        CHECK(std::isfinite(da.lip_thrust_n) && std::isfinite(da.moment_body_nm.y), "DuctAero NaN guard failed");
+
+        PowertrainState pt{};
+        const BatteryParams bp = MakeBatteryParamsFromPreset(p51);
+        const MotorEscParams mp = MakeMotorEscParamsFromPreset(p51);
+        InitPowertrainState(pt, bp, mp, p51.motor_spin_dir, 0.9, 25.0);
+        const double bad_u[4] = {qnan, pinf, -pinf, 0.5};
+        const double bad_q[4] = {qnan, 0.0, 0.0, 0.0};
+        const double bad_j[4] = {qnan, 1e-5, 1e-5, 1e-5};
+        const auto po = StepPowertrain64kHz(pt, bp, mp, bad_u, bad_q, bad_j, fpv::kMasterPhysicsDt);
+        CHECK(std::isfinite(po.v_bus_v) && std::isfinite(po.i_pack_a) && std::isfinite(po.omega_signed_rad_s[0]),
+              "Powertrain NaN guard failed");
+    }
+
+    std::printf("  [OK] Onboard 0.65m: hover rms=%.4f, burst=%.4f, teleport_pk=%.4f, VRS bark rms=%.4f (pk=%.3f), punch mean=%.5f, NaN guards OK\n",
+                rms_h, rms_b, pk_t, rms_v, pk_v, mean_p);
+}
+
+// ============================================================================
+// Test 14: Steady-Hover Throttle Calibration (5.1in, 3.5in, whoop65_bt20)
+// ============================================================================
+void TestHoverThrottleCalibration() {
+    std::printf("[14/14] Measuring Steady-Hover Throttle Calibration (5.1in, 3.5in, whoop65_bt20)...\n");
+
+    using namespace fpv::aero;
+    auto measure_hover_u = [](const char* preset_name, double soc, int settle_steps, double& out_rpm) -> double {
+        fpv::SimPresetParams p{};
+        LoadNamedPreset(preset_name, p);
+        const double weight_n = static_cast<double>(p.mass_kg) * fpv::kGravityMps2;
+        double lo = 0.05, hi = 0.90;
+        for (int it = 0; it < 15; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            auto eng = std::make_unique<QuadPhysicsEngine64kHz>();
+            InitQuadPhysicsEngine(*eng, p, {0.0, 0.0, 10.0}, soc);
+            eng->imu.cfg.enable_sensor_noise = false;
+            const float thr[4] = {static_cast<float>(mid), static_cast<float>(mid),
+                                  static_cast<float>(mid), static_cast<float>(mid)};
+            fpv::AeroFeedbackPacket fb{};
+            for (int i = 0; i < settle_steps; ++i) {
+                eng->state.pos_world_m = {0.0, 0.0, 10.0};
+                eng->state.vel_world_mps = {0.0, 0.0, 0.0};
+                eng->state.orientation = fpv::Quatd::Identity();
+                eng->state.omega_body_rad_s = {0.0, 0.0, 0.0};
+                fb = StepQuadSubstep64kHz(*eng, thr, {0.0f, 0.0f, 0.0f});
+            }
+            out_rpm = eng->state.rotors.rpm[0];
+            if (static_cast<double>(fb.total_thrust_n) < weight_n) lo = mid;
+            else hi = mid;
+        }
+        return 0.5 * (lo + hi);
+    };
+
+    double rpm51 = 0, rpm35 = 0, rpm65 = 0;
+    // 5.1in (tau_mech ~ 18 ms) & 3.5in (~34 ms) settle in <0.35 s; 65mm 25000KV whoop (~220 ms) needs 1.5 s.
+    const double u51 = measure_hover_u("5.1in",        0.90, 24000, rpm51);
+    const double u35 = measure_hover_u("3.5in",        0.90, 24000, rpm35);
+    const double u65 = measure_hover_u("whoop65_bt20", 0.90, 96000, rpm65);
+
+    CHECK(u51 > 0.19 && u51 < 0.27, "5.1in hover throttle u=%.4f out of realistic 0.19..0.27 range", u51);
+    CHECK(u35 > 0.18 && u35 < 0.27, "3.5in hover throttle u=%.4f out of realistic 0.18..0.27 range", u35);
+    CHECK(u65 > 0.29 && u65 < 0.38, "whoop65_bt20 hover throttle u=%.4f out of realistic 0.29..0.38 range", u65);
+
+    std::printf("  [OK] Hover calibration @SoC=0.90: 5.1in u=%.4f (CRSF=%.3f, %.0f RPM) | 3.5in u=%.4f (%.0f RPM) | whoop65 u=%.4f (%.0f RPM)\n",
+                u51, 2.0 * u51 - 1.0, rpm51, u35, rpm35, u65, rpm65);
+}
+
 } // namespace
 
 int main() {
@@ -753,10 +1299,16 @@ int main() {
     TestChippedBladeGyroSpikeAndImuRates();
     TestLatencyBenchmark();
     TestFarassat1ADopplerAndStereo();
+    Test3DReverseSpinEquilibrium();
+    TestVrsPropwashRealism();
+    TestHighSpeedForwardFlight();
+    TestGroundContactAndLanding();
+    TestFarassatOnboardContinuityAndBark();
+    TestHoverThrottleCalibration();
 
     std::printf("===========================================================================\n");
     if (g_failures == 0) {
-        std::printf("ALL 8 AERO/POWERTRAIN/AUDIO TEST SUITES PASSED (0 failures).\n");
+        std::printf("ALL 14 AERO/POWERTRAIN/AUDIO TEST SUITES PASSED (0 failures).\n");
         return 0;
     }
     std::fprintf(stderr, "FAILED with %d assertion failure(s).\n", g_failures);

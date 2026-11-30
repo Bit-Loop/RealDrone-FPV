@@ -56,10 +56,18 @@ DuctAeroOutput EvalShroudedDuctAero(
         return out;
     }
 
+    const float t_safe   = std::isfinite(rotor_thrust_n) ? rotor_thrust_n : 0.0f;
+    const float om_safe  = std::isfinite(omega_rad_s) ? omega_rad_s : 0.0f;
+    const float vi_safe  = std::isfinite(v_ind_duct_mps) ? v_ind_duct_mps : 0.0f;
+    const float vx_safe  = std::isfinite(v_rel_air_body_mps.x) ? v_rel_air_body_mps.x : 0.0f;
+    const float vy_safe  = std::isfinite(v_rel_air_body_mps.y) ? v_rel_air_body_mps.y : 0.0f;
+    const float vz_safe  = std::isfinite(v_rel_air_body_mps.z) ? v_rel_air_body_mps.z : 0.0f;
+    const float rho_safe = (std::isfinite(rho_air) && rho_air > 0.05f) ? rho_air : fpv::kAirDensitySeaLevel;
+
     const float R          = std::max(p.rotor_radius_m, 1e-4f);
     const float A_disk     = fpv::kPiF * R * R;
-    const float v_xy_mag   = std::hypot(v_rel_air_body_mps.x, v_rel_air_body_mps.y);
-    const float v_tip      = std::max(std::fabs(omega_rad_s) * R, 1.0f);
+    const float v_xy_mag   = std::hypot(vx_safe, vy_safe);
+    const float v_tip      = std::max(std::fabs(om_safe) * R, 1.0f);
     const float mu         = v_xy_mag / v_tip;
 
     out.eta_gap          = ComputeDuctGapEfficiency(p.tip_gap_m, R);
@@ -67,23 +75,25 @@ DuctAeroOutput EvalShroudedDuctAero(
     out.sigma_eff        = ComputeDuctSigmaEff(p, mu);
 
     // Bellmouth lip suction generates extra thrust in forward (positive) flow;
-    // negligible diffuser benefit during Turtle Mode reverse flow.
-    out.lip_thrust_n = (rotor_thrust_n > 0.0f)
-                           ? ((out.sigma_eff - 1.0f) * rotor_thrust_n)
+    // negligible diffuser benefit during Turtle Mode / 3D reverse flow.
+    out.lip_thrust_n = (t_safe > 0.0f)
+                           ? ((out.sigma_eff - 1.0f) * t_safe)
                            : 0.0f;
 
-    // Ingested axial velocity through the duct: v_ind_duct + max(0, -w_inf)
-    // (w_inf < 0 when air enters from above, e.g. climb or forward tilt)
-    const float v_through = std::max(0.0f, v_ind_duct_mps + std::max(0.0f, -v_rel_air_body_mps.z));
-    const float mdot_duct = rho_air * A_disk * v_through;
+    // Ingested axial velocity through the duct: forward draws from above (-vz > 0),
+    // reverse draws from below (+vz > 0) so ram drag acts symmetrically in 3D inverted mode.
+    const float v_through = (vi_safe >= 0.0f)
+                                ? std::max(0.0f, vi_safe + std::max(0.0f, -vz_safe))
+                                : std::max(0.0f, -vi_safe + std::max(0.0f, vz_safe));
+    const float mdot_duct = rho_safe * A_disk * v_through;
 
     // Ram momentum drag (turning horizontal crossflow into axial duct flow) + outer shroud drag
     const float A_shroud   = 2.0f * p.outer_radius_m * p.duct_height_m;
-    const float drag_coeff = p.k_ram * mdot_duct + 0.5f * rho_air * p.cd_shroud * A_shroud * v_xy_mag;
+    const float drag_coeff = p.k_ram * mdot_duct + 0.5f * rho_safe * p.cd_shroud * A_shroud * v_xy_mag;
 
     out.ram_drag_body_n = {
-        drag_coeff * v_rel_air_body_mps.x,
-        drag_coeff * v_rel_air_body_mps.y,
+        drag_coeff * vx_safe,
+        drag_coeff * vy_safe,
         0.0f
     };
 
@@ -95,12 +105,15 @@ DuctAeroOutput EvalShroudedDuctAero(
 
     // Nose-up crosswind pitching moment (ARCHITECTURE_AND_MATH.md Eq. 414):
     // M_duct = (dz_lip * z_hat) x F_ram + C_m_lip * rho * A_disk * R * |V_xy| * v_through * (z_hat x V_xy_hat)
+    // Bellmouth lip moment applies in forward ingested flow (t_safe > 0).
     const fpv::Vec3f z_hat{0.0f, 0.0f, 1.0f};
     const fpv::Vec3f m_ram = (z_hat * p.delta_z_lip_m).cross(out.ram_drag_body_n);
 
     const float inv_vxy = 1.0f / (v_xy_mag + 1e-6f);
-    const fpv::Vec3f v_xy_dir{v_rel_air_body_mps.x * inv_vxy, v_rel_air_body_mps.y * inv_vxy, 0.0f};
-    const float m_lip_mag = p.cm_lip * rho_air * A_disk * R * v_xy_mag * v_through;
+    const fpv::Vec3f v_xy_dir{vx_safe * inv_vxy, vy_safe * inv_vxy, 0.0f};
+    const float m_lip_mag = (t_safe > 0.0f)
+                                ? (p.cm_lip * rho_safe * A_disk * R * v_xy_mag * v_through)
+                                : 0.0f;
     const fpv::Vec3f m_lip = z_hat.cross(v_xy_dir) * m_lip_mag;
 
     out.moment_body_nm = m_ram + m_lip;

@@ -14,7 +14,12 @@ constexpr double kTwoPi = fpv::kTwoPi;
 constexpr double kCopperTempCoeff = 0.00393; // Copper resistance alpha [1/K]
 
 inline double Clampd(double v, double lo, double hi) noexcept {
+    if (!std::isfinite(v)) return lo;
     return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline double SafeFinited(double v, double fallback = 0.0) noexcept {
+    return std::isfinite(v) ? v : fallback;
 }
 
 } // namespace
@@ -214,6 +219,8 @@ void StepBatteryOnly(
     double i_tot_a,
     double dt_s) noexcept
 {
+    i_tot_a = Clampd(SafeFinited(i_tot_a), -500.0, 500.0);
+    dt_s    = Clampd(SafeFinited(dt_s), 0.0, 0.05);
     const double ns      = static_cast<double>(bat.series_cells);
     const double r_cell  = EvalCellResistanceOhm(bat, st.soc_0_1, st.cell_temp_c);
     const double v_ocv_c = EvalCellOcvVolts(st.soc_0_1, bat.is_lihv, bat.cell_v_max);
@@ -254,6 +261,7 @@ PowertrainStepOutput StepPowertrain64kHz(
 {
     PowertrainStepOutput out{};
 
+    dt_s = Clampd(dt_s, 1e-9, 0.01);
     const double ns      = static_cast<double>(bat.series_cells);
     const double v_ocv_c = EvalCellOcvVolts(st.soc_0_1, bat.is_lihv, bat.cell_v_max);
     const double r_cell  = EvalCellResistanceOhm(bat, st.soc_0_1, st.cell_temp_c);
@@ -263,7 +271,7 @@ PowertrainStepOutput StepPowertrain64kHz(
     const double r_bus_eff  = ns * r_cell + bat.r_harness_ohm;
 
     // Motor electrical constants: Ke = Kt = 60 / (2*pi*KV) [V/(rad/s) == N*m/A]
-    const double ke = 60.0 / (kTwoPi * mot.kv_rpm_per_v);
+    const double ke = 60.0 / (kTwoPi * std::max(mot.kv_rpm_per_v, 10.0));
     const double kt = ke * 0.965; // Trapezoidal/BLDC commutation factor
 
     // ESC PWM duty slew (models commutation latency / Bluejay vs BLHeli_32 / AM32 step response)
@@ -281,7 +289,7 @@ PowertrainStepOutput StepPowertrain64kHz(
 
     // 1. Build closed-form exponential-Euler linear relation I_m(V_bus) = a_lin[m] + b_lin[m] * V_bus
     for (int m = 0; m < fpv::kMaxMotors; ++m) {
-        const double cmd = Clampd(throttle_cmd[m], -1.0, 1.0);
+        const double cmd = Clampd(SafeFinited(throttle_cmd[m]), -1.0, 1.0);
         st.duty_filtered[m] += pwm_alpha * (cmd - st.duty_filtered[m]);
         u[m] = st.duty_filtered[m];
 
@@ -321,6 +329,7 @@ PowertrainStepOutput StepPowertrain64kHz(
 
         // Bus current through synchronous PWM bridge: I_bus_m = u_m * I_phase_m
         // When braking (u_m > 0, E_m > u_m * V_bus => I_phase < 0), I_bus_m < 0 (energy returns to pack!)
+        // In 3D reverse braking (u_m < 0, E_m < u_m * V_bus => I_phase > 0), I_bus_m < 0 (regen works in 3D too!)
         const double i_bus_m = u[m] * i_phase;
         st.phase_current_a[m] = i_phase;
         st.bus_current_a[m]   = i_bus_m;
@@ -330,16 +339,18 @@ PowertrainStepOutput StepPowertrain64kHz(
         }
 
         // Electromagnetic torque minus smooth no-load iron/bearing friction
-        const double omega_m  = st.omega_mag_rad_s[m];
+        const double omega_m  = SafeFinited(st.omega_mag_rad_s[m]);
         const double tau_loss = kt * mot.i0_a * std::tanh(omega_m / 60.0);
         const double tau_em   = kt * i_phase - tau_loss;
         st.motor_torque_nm[m] = tau_em;
 
-        // Rotor + bell shaft angular acceleration
-        const double J_tot = std::max(mot.motor_inertia_kgm2 + prop_inertia_kgm2[m], 1e-9);
-        const double omega_dot = (tau_em - aero_torque_nm[m]) / J_tot;
+        // Rotor + bell shaft angular acceleration (q_aero > 0 opposes +omega_m, q_aero < 0 opposes -omega_m)
+        const double q_aero = SafeFinited(aero_torque_nm[m]);
+        const double j_prop = std::max(SafeFinited(prop_inertia_kgm2[m]), 0.0);
+        const double J_tot  = std::max(mot.motor_inertia_kgm2 + j_prop, 1e-9);
+        const double omega_dot = (tau_em - q_aero) / J_tot;
         st.omega_dot_rad_s2[m] = omega_dot;
-        st.omega_mag_rad_s[m]  = omega_m + dt_s * omega_dot;
+        st.omega_mag_rad_s[m]  = Clampd(omega_m + dt_s * omega_dot, -25000.0, 25000.0);
 
         // Copper winding thermal ODE (I^2*R + core loss - propwash convection)
         const double rm_t    = mot.rm_ref_ohm * (1.0 + kCopperTempCoeff * (st.winding_temp_c[m] - 25.0));

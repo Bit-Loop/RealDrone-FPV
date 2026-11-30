@@ -73,10 +73,20 @@ struct alignas(64) BladeSpanSoA {
     int   num_blades;
     bool  u_lbm_dirty;                  // Avoids redundant zeroing when LBM wake probe is absent
 
+    // Offset-hinge 1st mass moment, VRS propwash shedding state & forward-flight inflow skew
+    float S_beta[kMaxBlades];           // sum(m_i * (r_i - e_beta)) [kg*m] for offset-hinge hub shear
+    float vrs_phase;                    // Deterministic Strouhal vortex-shedding phase [rad]
+    float vrs_intensity;                // Smoothed VRS severity [0..1] (0 in hover/climb/fast cruise)
+    float blade_skew_slope;             // Per-blade Pitt-Peters longitudinal skew (-k_x * cos_fwd / R) [1/m]
+    float blade_vrs_dv;                 // Per-blade unsteady VRS axial inflow gust [m/s]
+    float mean_v_ind_prev;              // Previous-step disk-averaged induced velocity [m/s]
+    float prev_thrust_n;                // Previous-step rotor thrust [N] for exact v_h = sqrt(|T|/(2*rho*A))
+
     Polar360Params polar;
 };
 
 static_assert(alignof(BladeSpanSoA) == 64, "BladeSpanSoA must be 64-byte aligned");
+static_assert(std::is_trivially_copyable_v<BladeSpanSoA>, "BladeSpanSoA must remain trivially copyable");
 static_assert(offsetof(BladeSpanSoA, r) % 64 == 0);
 static_assert(offsetof(BladeSpanSoA, dr) % 64 == 0);
 static_assert(offsetof(BladeSpanSoA, chord) % 64 == 0);

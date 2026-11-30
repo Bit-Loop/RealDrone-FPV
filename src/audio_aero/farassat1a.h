@@ -37,15 +37,15 @@ struct ObserverPose {
 struct FarassatConfig {
     float speed_of_sound_mps    = fpv::kSpeedOfSoundMps; // 343.0 m/s
     float min_distance_m        = 0.08f;                 // Near-field singularity guard [m]
-    float fullscale_pressure_pa = 6.0f;                  // Pa corresponding to ~0.76 output amplitude (soft-limited)
-    float loading_noise_gain    = 1.0f;                  // Farassat 1A tonal + BVI prop bark gain
-    float esc_whine_gain        = 0.22f;                 // Brushless stator whine gain
-    float broadband_te_gain     = 0.28f;                 // Trailing-edge broadband turbulence gain
+    float fullscale_pressure_pa = 3.2f;                  // Pa corresponding to ~0.76 output amplitude (soft-limited)
+    float loading_noise_gain    = 1.0f;                  // Farassat 1A tonal + arm-pass + BVI prop bark gain
+    float esc_whine_gain        = 0.20f;                 // Brushless stator whine gain (balanced ~12 dB under BPF)
+    float broadband_te_gain     = 0.18f;                 // Trailing-edge broadband air-rush gain
     bool  enable_dc_blocker     = true;                  // 20 Hz DC blocker on drain
     bool  enable_soft_limiter   = true;                  // Smooth tanh limiter on drain
 };
 
-// Persistent previous-step world-frame dipole vectors for exact inertial dF/dt and dM/dt
+// Persistent previous-step world-frame dipole vectors & smoothed blade-local loads for click-free dF/dt
 struct alignas(64) BladeDipoleHistory {
     alignas(64) float prev_Fx[fpv::kBemtStations];
     alignas(64) float prev_Fy[fpv::kBemtStations];
@@ -53,11 +53,14 @@ struct alignas(64) BladeDipoleHistory {
     alignas(64) float prev_Mx[fpv::kBemtStations];
     alignas(64) float prev_My[fpv::kBemtStations];
     alignas(64) float prev_Mz[fpv::kBemtStations];
+    alignas(64) float smooth_dT[fpv::kBemtStations];
+    alignas(64) float smooth_dFt[fpv::kBemtStations];
 };
 
 struct Farassat1ASynthesizer {
     FarassatConfig     cfg{};
     BladeDipoleHistory hist[fpv::kMaxMotors][fpv::kMaxBladesPerRotor]{};
+    fpv::Vec3d         prev_drone_pos_m{0.0, 0.0, 0.0};
     bool               initialized = false;
 
     std::uint64_t      source_step_64k = 0ULL;
@@ -68,15 +71,22 @@ struct Farassat1ASynthesizer {
     alignas(64) float  ring_L[kAudioRingSize]{};
     alignas(64) float  ring_R[kAudioRingSize]{};
 
-    // Per-motor ESC whine electrical phases & broadband trailing-edge filter states
+    // Per-motor ESC whine electrical phases, 2-pole broadband filters & propwash bark envelope
     double             esc_elec_phase[fpv::kMaxMotors]{};
     float              bb_lp_state[fpv::kMaxMotors]{};
+    float              bb_lp2_state[fpv::kMaxMotors]{};
     float              bb_hp_state[fpv::kMaxMotors]{};
+    float              bark_env[fpv::kMaxMotors]{};
+    float              bark_lp1[fpv::kMaxMotors]{};
+    float              bark_lp2[fpv::kMaxMotors]{};
+    float              bark_hp[fpv::kMaxMotors]{};
     std::uint64_t      rng_state = 0x51A7F10A48000ULL;
 
-    // Stereo DC-blocker states on 48 kHz drain
+    // Stereo DC-blocker states on 48 kHz drain (pre-limiter static pressure + post-limiter asymmetry guard)
     float              dc_prev_x_L = 0.0f, dc_prev_y_L = 0.0f;
     float              dc_prev_x_R = 0.0f, dc_prev_y_R = 0.0f;
+    float              post_dc_x_L = 0.0f, post_dc_y_L = 0.0f;
+    float              post_dc_x_R = 0.0f, post_dc_y_R = 0.0f;
 
     // Diagnostics
     std::uint64_t      total_splats_accepted = 0ULL;
