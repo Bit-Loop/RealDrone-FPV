@@ -49,7 +49,7 @@ if(TARGET libfpv_hetero_hosts_core AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_
   add_executable(test_hosts test_hosts.cpp)
   realdrone_configure_cxx_target(test_hosts OFF)
   target_link_libraries(test_hosts PRIVATE libfpv_hetero_hosts_core)
-  add_test(NAME hosts_adapters COMMAND test_hosts)
+  add_test(NAME hosts_adapters COMMAND test_hosts WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()
 
 # 6. End-to-End Stage 1 Integration Smoke Test (9950X + RTX 5070 Full Pipeline)

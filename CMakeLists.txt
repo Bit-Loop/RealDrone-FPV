@@ -158,6 +158,7 @@ if(REALDRONE_ENABLE_JOLT AND NOT (WIN32 AND CMAKE_CROSSCOMPILING) AND EXISTS "${
   set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
   set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
   set(CPP_EXCEPTIONS_ENABLED ON CACHE BOOL "" FORCE)
+  set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
   set(USE_AVX512 ${REALDRONE_NATIVE_ZNVER5} CACHE BOOL "" FORCE)
   set(USE_AVX2 ON CACHE BOOL "" FORCE)
   set(USE_FMADD ON CACHE BOOL "" FORCE)
@@ -229,6 +230,7 @@ endforeach()
 
 if(_HAVE_DAEMON_CORE)
   add_library(libfpv_hetero_daemon_core STATIC ${DAEMON_CORE_SOURCES})
+  set_target_properties(libfpv_hetero_daemon_core PROPERTIES PREFIX "")
   realdrone_configure_cxx_target(libfpv_hetero_daemon_core OFF)
   if(WIN32)
     target_link_libraries(libfpv_hetero_daemon_core PUBLIC avrt)
@@ -256,6 +258,7 @@ endforeach()
 
 if(_HAVE_AERO)
   add_library(libfpv_hetero_aero STATIC ${AERO_SOURCES})
+  set_target_properties(libfpv_hetero_aero PROPERTIES PREFIX "")
   realdrone_configure_cxx_target(libfpv_hetero_aero ON)
 endif()
 
@@ -277,6 +280,7 @@ endforeach()
 if(REALDRONE_ENABLE_CUDA AND _HAVE_GPU_CUDA)
   add_library(libfpv_hetero_gpu_cuda STATIC ${GPU_CUDA_SOURCES})
   set_target_properties(libfpv_hetero_gpu_cuda PROPERTIES
+    PREFIX ""
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     CUDA_STANDARD 20
     CUDA_STANDARD_REQUIRED ON
@@ -310,13 +314,14 @@ endforeach()
 
 if(_HAVE_WORLD_HIL AND REALDRONE_HAS_JOLT)
   add_library(libfpv_hetero_world_hil STATIC ${WORLD_HIL_SOURCES})
+  set_target_properties(libfpv_hetero_world_hil PROPERTIES PREFIX "")
   realdrone_configure_cxx_target(libfpv_hetero_world_hil ON)
   target_link_libraries(libfpv_hetero_world_hil PUBLIC Jolt)
   if(EXISTS "${REALDRONE_NANOVDB_INCLUDE_DIR}")
-    target_include_directories(libfpv_hetero_world_hil PRIVATE "${REALDRONE_NANOVDB_INCLUDE_DIR}")
+    target_include_directories(libfpv_hetero_world_hil SYSTEM PRIVATE "${REALDRONE_NANOVDB_INCLUDE_DIR}")
   endif()
   if(EXISTS "${REALDRONE_HIDAPI_DIR}/hidapi")
-    target_include_directories(libfpv_hetero_world_hil PRIVATE "${REALDRONE_HIDAPI_DIR}/hidapi")
+    target_include_directories(libfpv_hetero_world_hil SYSTEM PRIVATE "${REALDRONE_HIDAPI_DIR}/hidapi")
   endif()
   if(REALDRONE_ENABLE_SIMITL AND EXISTS "${REALDRONE_LIBFPV_DIR}/CMakeLists.txt")
     set(LIBFPV_SPLIT_PROCESS ON CACHE BOOL "" FORCE)
@@ -336,6 +341,8 @@ endif()
 set(HOSTS_CORE_SOURCES
   src/hosts/rdr2_rage/wine_shm_client.cpp
   src/hosts/rdr2_rage/rdr2_world_streamer.cpp
+  src/hosts/rdr2_rage/rdr2_vulkan_hook.cpp
+  src/hosts/rdr2_rage/asi_main.cpp
   src/hosts/cp2077_red4ext/physx342_extractor.cpp
   src/hosts/cp2077_red4ext/streamline_dlss4_hook.cpp
 )
@@ -348,12 +355,17 @@ endforeach()
 
 if(_HAVE_HOSTS_CORE)
   add_library(libfpv_hetero_hosts_core STATIC ${HOSTS_CORE_SOURCES})
+  set_target_properties(libfpv_hetero_hosts_core PROPERTIES PREFIX "")
   realdrone_configure_cxx_target(libfpv_hetero_hosts_core OFF)
   if(EXISTS "${REALDRONE_VULKAN_HEADERS_DIR}")
-    target_include_directories(libfpv_hetero_hosts_core PRIVATE "${REALDRONE_VULKAN_HEADERS_DIR}")
+    target_include_directories(libfpv_hetero_hosts_core SYSTEM PRIVATE "${REALDRONE_VULKAN_HEADERS_DIR}")
   endif()
   if(EXISTS "${REALDRONE_STREAMLINE_INCLUDE_DIR}")
-    target_include_directories(libfpv_hetero_hosts_core PRIVATE "${REALDRONE_STREAMLINE_INCLUDE_DIR}")
+    target_include_directories(libfpv_hetero_hosts_core SYSTEM PRIVATE "${REALDRONE_STREAMLINE_INCLUDE_DIR}")
+  endif()
+  list(GET REALDRONE_PHYSX34_INCLUDE_DIRS 0 _physx_inc0)
+  if(EXISTS "${_physx_inc0}")
+    target_include_directories(libfpv_hetero_hosts_core SYSTEM PRIVATE ${REALDRONE_PHYSX34_INCLUDE_DIRS})
   endif()
 endif()
 
@@ -377,13 +389,56 @@ if(WIN32 OR MINGW OR MSVC)
       SUFFIX ".asi"
     )
     realdrone_configure_cxx_target(realdrone_rdr2 OFF)
-    target_include_directories(realdrone_rdr2 PRIVATE
+    target_compile_definitions(realdrone_rdr2 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_include_directories(realdrone_rdr2 SYSTEM PRIVATE
       "${REALDRONE_VULKAN_HEADERS_DIR}"
       "${REALDRONE_SCRIPTHOOK_RDR2_DIR}/inc"
       "${REALDRONE_MINHOOK_DIR}/include"
     )
     if(TARGET minhook)
       target_link_libraries(realdrone_rdr2 PRIVATE minhook)
+    endif()
+    if(MINGW)
+      # ScriptHookRDR2.dll exports MSVC-mangled C++ symbols; on x64 Windows the calling
+      # convention is identical, so map MinGW Itanium names onto the exact PE DLL exports.
+      find_program(REALDRONE_DLLTOOL NAMES x86_64-w64-mingw32-dlltool dlltool)
+      if(REALDRONE_DLLTOOL)
+        set(_sh_def "${CMAKE_BINARY_DIR}/ScriptHookRDR2_mingw.def")
+        set(_sh_imp "${CMAKE_BINARY_DIR}/libScriptHookRDR2_mingw.a")
+        file(WRITE "${_sh_def}"
+          "LIBRARY ScriptHookRDR2.dll\n"
+          "EXPORTS\n"
+          "  _Z10nativeInity == ?nativeInit@@YAX_K@Z\n"
+          "  _Z12nativePush64y == ?nativePush64@@YAX_K@Z\n"
+          "  _Z10nativeCallv == ?nativeCall@@YAPEA_KXZ\n"
+          "  _Z10scriptWaitm == ?scriptWait@@YAXK@Z\n"
+          "  _Z14scriptRegisterP11HINSTANCE__PFvvE == ?scriptRegister@@YAXPEAUHINSTANCE__@@P6AXXZ@Z\n"
+          "  _Z30scriptRegisterAdditionalThreadP11HINSTANCE__PFvvE == ?scriptRegisterAdditionalThread@@YAXPEAUHINSTANCE__@@P6AXXZ@Z\n"
+          "  _Z16scriptUnregisterP11HINSTANCE__ == ?scriptUnregister@@YAXPEAUHINSTANCE__@@@Z\n"
+          "  _Z16scriptUnregisterPFvvE == ?scriptUnregister@@YAXP6AXXZ@Z\n"
+          "  _Z23keyboardHandlerRegisterPFvmthiiiiE == ?keyboardHandlerRegister@@YAXP6AXKGEHHHH@Z@Z\n"
+          "  _Z25keyboardHandlerUnregisterPFvmthiiiiE == ?keyboardHandlerUnregister@@YAXP6AXKGEHHHH@Z@Z\n"
+          "  _Z12getGlobalPtri == ?getGlobalPtr@@YAPEA_KH@Z\n"
+          "  _Z14getGameVersionv == ?getGameVersion@@YA?AW4eGameVersion@@XZ\n"
+          "  _Z24getScriptHandleBaseAddressi == ?getScriptHandleBaseAddress@@YAPEAEH@Z\n"
+          "  _Z19worldGetAllVehiclesPii == ?worldGetAllVehicles@@YAHPEAHH@Z\n"
+          "  _Z15worldGetAllPedsPii == ?worldGetAllPeds@@YAHPEAHH@Z\n"
+          "  _Z18worldGetAllObjectsPii == ?worldGetAllObjects@@YAHPEAHH@Z\n"
+          "  _Z18worldGetAllPickupsPii == ?worldGetAllPickups@@YAHPEAHH@Z\n"
+        )
+        add_custom_command(
+          OUTPUT "${_sh_imp}"
+          COMMAND "${REALDRONE_DLLTOOL}" -d "${_sh_def}" -l "${_sh_imp}" -m i386:x86-64
+          DEPENDS "${_sh_def}"
+          COMMENT "Generating MinGW -> MSVC PE import library for ScriptHookRDR2.dll"
+          VERBATIM
+        )
+        add_custom_target(scripthook_rdr2_mingw_implib DEPENDS "${_sh_imp}")
+        add_dependencies(realdrone_rdr2 scripthook_rdr2_mingw_implib)
+        target_link_libraries(realdrone_rdr2 PRIVATE "${_sh_imp}")
+      endif()
+    elseif(EXISTS "${REALDRONE_SCRIPTHOOK_RDR2_DIR}/lib/ScriptHookRDR2.lib")
+      target_link_libraries(realdrone_rdr2 PRIVATE "${REALDRONE_SCRIPTHOOK_RDR2_DIR}/lib/ScriptHookRDR2.lib")
     endif()
     target_link_libraries(realdrone_rdr2 PRIVATE user32 kernel32 dxgi)
     if(MINGW)
@@ -403,7 +458,8 @@ if(WIN32 OR MINGW OR MSVC)
       SUFFIX ".dll"
     )
     realdrone_configure_cxx_target(cp2077_red4ext OFF)
-    target_include_directories(cp2077_red4ext PRIVATE
+    target_compile_definitions(cp2077_red4ext PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_include_directories(cp2077_red4ext SYSTEM PRIVATE
       ${REALDRONE_PHYSX34_INCLUDE_DIRS}
       "${REALDRONE_STREAMLINE_INCLUDE_DIR}"
       "${REALDRONE_RED4EXT_SDK_DIR}/include"
