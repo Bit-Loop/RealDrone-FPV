@@ -256,8 +256,10 @@ int main(int argc, char** argv) {
     sdf_compiler.WaitAllIdle();
     const auto brick_table = sdf_compiler.BuildHashTableSnapshot();
     const auto sdf_stats   = sdf_compiler.GetStats();
-    std::printf("  World Cache   : Jolt chunks=%zu | SDF bricks=%zu (2,048 B/brick, hash_cap=%u)\n",
-                jolt_cache.GetStats().chunk_count, brick_table.BrickCount(), brick_table.HashCapacity());
+    std::printf("  World Cache   : Jolt chunks=%zu | SDF bricks=%zu (jobs=%llu, 2,048 B/brick, hash_cap=%u)\n",
+                jolt_cache.GetStats().chunk_count, brick_table.BrickCount(),
+                static_cast<unsigned long long>(sdf_stats.jobs_completed),
+                brick_table.HashCapacity());
     require(brick_table.BrickCount() > 0u, "SdfBrickCompiler must compile >0 canyon bricks");
 
     // Initialize RTX 5070 Blackwell 8-SM Green Context GPU LBM + 5.8 GHz RF Engine
