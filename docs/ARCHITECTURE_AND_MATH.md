@@ -680,16 +680,17 @@ inline void ExtractDirtyCellShapes(physx::PxScene* scene0, const physx::PxVec3& 
 } // namespace fpv::cp2077
 ```
 
-### 4.2 Streamline DLSS 4 Reactive Mask (`kBufferTypeReactiveMaskHint = 36`) & Post-MFG OSD
-1. **Foreground Rotor Pass (`z_near = 0.005 m`):** Executes immediately after `sl::kBufferTypeHUDLessColor` (`= 2`) is populated, depth-tested against linearized scene depth, writing premultiplied blade color into `kBufferTypeHUDLessColor`, rigid-hub motion vectors in Streamline's viewport scale, and `1.0f` (`MAX` blend) into an `R8_UNORM` texture tagged as **`sl::kBufferTypeReactiveMaskHint` (`= 36`)** (plus optional `sl::kBufferTypeTransparencyAndCompositionMaskHint = 37`) with `sl::ResourceLifecycle::eValidUntilPresent` via detoured `slSetTagForFrame` / `slSetTag` in `sl.interposer.dll`.
-2. **Tear-Free OSD & 5.8 GHz Link Under DLSS-G MFG (`sl::kFeatureDLSS_G = 1000`):**
-   - Queries `slDLSSGGetState` (`DLSSGState::numFramesToGenerateMax`, `bIsDynamicMFGSupported`, `inputsProcessingCompletionFence`).
-   - **Clean Digital OSD Mode:** Tag premultiplied RGBA8 OSD/overlay buffer as **`sl::kBufferTypeUIColorAndAlpha` (`= 23`)** (`eValidUntilPresent`, optional lens distortion via `sl::kBufferTypeBidirectionalDistortionField = 50`) with `sl::DLSSGOptions::enableUserInterfaceRecomposition = sl::Boolean::eTrue`.
-   - **5.8 GHz Analog Tear / HDZero Slice Mode:** Hook hardware `IDXGISwapChain::Present` / `vkQueuePresentKHR` downstream of `sl.interposer.dll`'s proxy swapchain so RF noise and crisp OSD execute at full post-MFG refresh rate (`120–240 Hz`).
+### 4.2 Graphics Hooks: RDR2 Vulkan Post-TAA Hook (Stage 2) & Streamline DLSS 4 MFG (Stage 4)
+1. ***Red Dead Redemption 2* (`RDR2.exe` `1.0.1491.50`, `kSettingAPI_Vulkan`, `no sl.interposer.dll` — Primary Stage 2 Target):**
+   - Audited directly against `/run/media/bitloop/DREAD/Red Dead Redemption 2/`: RDR2 uses RAGE TAA + direct `nvngx_dlss.dll` (`14 MiB`) / `ffx_fsr2_api_vk_x64.dll` rather than Streamline.
+   - `realdrone_rdr2.asi` detours `vkQueuePresentKHR` (and DXGI `IDXGISwapChain::Present` fallback) via `MinHook` + `Vulkan-Headers`, rendering the `z_near = 0.005 m` 2-stage CMOS rolling-shutter rotor cone **post-TAA / post-DLSS** at native `2560×1440 @ 144 Hz` followed immediately by the 5.8 GHz Analog/HDZero goggle shader and MAX7456/HD OSD—achieving 100% immunity to RAGE TAA ghosting.
+2. ***Cyberpunk 2077* Streamline DLSS 4 Reactive Mask & Post-MFG OSD (Deferred Stage 4 Target, `sl::kFeatureDLSS_G = 1000`):**
+   - Executes `z_near = 0.005 m` rotor pass immediately after `sl::kBufferTypeHUDLessColor` (`= 2`) is populated, tagging `1.0f` (`MAX` blend) into **`sl::kBufferTypeReactiveMaskHint` (`= 36`)** (`eValidUntilPresent`) via detoured `slSetTagForFrame` / `slSetTag` in `sl.interposer.dll`.
+   - Queries `slDLSSGGetState` (`DLSSGState::numFramesToGenerateMax`, `bIsDynamicMFGSupported`, `inputsProcessingCompletionFence`), compositing clean OSD via **`sl::kBufferTypeUIColorAndAlpha` (`= 23`)** (`DLSSGOptions::enableUserInterfaceRecomposition = sl::Boolean::eTrue`) or hooking hardware `IDXGISwapChain::Present` downstream of `sl.interposer.dll` when 5.8 GHz sync-tear/slice noise is active.
 
-### 4.3 Dual-Focus World Sector Streaming Anchors & *RDR2* RAGE Native Fallback
+### 4.3 Dual-Focus World Sector Streaming Anchors & *RDR2* RAGE Collision Extraction
 
-In *Red Dead Redemption 2* (`RDR2.exe`, `ScriptHookRDR2`), Rockstar's RAGE engine publishes no official C++ headers for `phBound`. Our Stage 4 `libfpv_rdr2.asi` adapter combines a prologue-verified static-bound reader with a patch-proof fallback sweeping RAGE's native shape-test APIs (`START_SHAPE_TEST_CAPSULE`, community native hash `0x28579D1B8F8AAC80`, and `START_SHAPE_TEST_LOS_PROBE`) across a lookahead fan around the drone's velocity vector into the external `JoltPhysics` cache.
+In *Red Dead Redemption 2* (`RDR2.exe` verified build `1.0.1491.50`, `PE_timestamp = 0x65eec92e`), Rockstar's RAGE engine publishes no official C++ headers for `phBound`. Our Stage 2 `realdrone_rdr2.asi` adapter combines a PE-timestamp-guarded RAGE static-bound reader with a patch-proof fallback sweeping RAGE's native shape-test APIs (`START_SHAPE_TEST_CAPSULE`, community native hash `0x28579D1B8F8AAC80`, and `START_SHAPE_TEST_LOS_PROBE`) across a lookahead fan around the drone's velocity vector into the external `JoltPhysics` cache (shared zero-copy across Wine <-> Linux CCD1 via `Z:\dev\shm\realdrone_fpv_shm` <-> `/dev/shm/realdrone_fpv_shm`).
 
 | Host Engine | Primary Anchor (Pilot) | Secondary Anchor (Active Drone) | Native / Engine Streaming Implementation |
 | :--- | :--- | :--- | :--- |

@@ -22,7 +22,9 @@
 | `third_party/RED4ext.SDK` | [`wopss/RED4ext.SDK`](https://github.com/wopss/RED4ext.SDK) | **MIT** | Native C++20 plugin SDK for *Cyberpunk 2077* (REDengine 4 RTTI & engine systems). |
 | `third_party/cp2077-archive-xl` | [`psiberx/cp2077-archive-xl`](https://github.com/psiberx/cp2077-archive-xl) | **MIT** | Conflict-free custom `.ent` / `.mesh` drone chassis & rotor asset registration in *Cyberpunk 2077*. |
 | `third_party/cp2077-codeware` | [`psiberx/cp2077-codeware`](https://github.com/psiberx/cp2077-codeware) | **MIT** | `DynamicEntitySystem`, camera lifecycle, and sector streaming wrappers for REDengine 4. |
-| `third_party/ScriptHookRDR2-SDK` | [`Evasion3356/ScriptHookRDR2-SDK`](https://github.com/Evasion3356/ScriptHookRDR2-SDK) | **Permissive SDK** | Native `.asi` headers (`natives.h`, `types.h`, `main.h`) for *Red Dead Redemption 2* (Stage 4 RAGE integration). |
+| `third_party/ScriptHookRDR2-SDK` | [`Evasion3356/ScriptHookRDR2-SDK`](https://github.com/Evasion3356/ScriptHookRDR2-SDK) | **Permissive SDK** | Native `.asi` headers (`natives.h`, `types.h`, `main.h`) for *Red Dead Redemption 2* (`1.0.1491.50` primary Stage 2 target). |
+| `third_party/minhook` | [`TsudaKageyu/minhook`](https://github.com/TsudaKageyu/minhook) | **BSD-2-Clause** | Minimalistic x64 function detouring for RDR2 `vkQueuePresentKHR` / `IDXGISwapChain::Present` and RAGE static bound hooks. |
+| `third_party/Vulkan-Headers` | [`KhronosGroup/Vulkan-Headers`](https://github.com/KhronosGroup/Vulkan-Headers) | **Apache-2.0 OR MIT** | Self-contained Vulkan API headers (`vulkan.h` + `VK_KHR_external_memory_*`) for cross-compiling `realdrone_rdr2.asi` against RDR2's `kSettingAPI_Vulkan` renderer. |
 
 ---
 

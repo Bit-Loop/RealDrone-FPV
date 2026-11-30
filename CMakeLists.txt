@@ -67,6 +67,8 @@ set(REALDRONE_PHYSX34_INCLUDE_DIRS
 )
 set(REALDRONE_RED4EXT_SDK_DIR         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/RED4ext.SDK")
 set(REALDRONE_SCRIPTHOOK_RDR2_DIR     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ScriptHookRDR2-SDK")
+set(REALDRONE_MINHOOK_DIR             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook")
+set(REALDRONE_VULKAN_HEADERS_DIR      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers/include")
 
 message(STATUS "RealDrone-FPV v${PROJECT_VERSION} — Architecture & ABI-verified scaffold ready.")
 message(STATUS "  Target CUDA Arch : sm_${CMAKE_CUDA_ARCHITECTURES} (CUDA enabled: ${REALDRONE_ENABLE_CUDA})")

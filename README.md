@@ -76,12 +76,12 @@ Existing game drone mods couple simple empirical forces to render-frame ticks or
 
 ---
 
-## Staged Implementation Roadmap (Zero Spec Creep)
+## Staged Implementation Roadmap (RDR2 First, Zero Spec Creep)
 
 1. **Stage 1 — Standalone `libfpv-hetero` HIL + $64^3$ L2 LBM + Farassat 1A Testbed:** Bring up CCD1 scheduling, `64 kHz` BEMT + 2-RC sag, `SimITL` (`8 / 3.2 kHz` + ELRS gate + `.bbl`), `8-SM` Green Context $64^3$ `4 kHz` L2 wake, `32 kHz` `Jolt` blade chipping, and Farassat 1A "prop bark" with a `<2 s` standalone iteration loop.
-2. **Stage 2 — *Cyberpunk 2077* Native Integration:** Connect `RED4ext` SPSC shim, `PhysX3_x64.dll` Scene 0 `1,024 m`-origin / `PxShape` slot-6 chunk extractor, `z_near = 0.005 m` CMOS rolling-shutter rotor shader (`kBufferTypeReactiveMaskHint = 36`), and post-DLSS 4 MFG OSD.
-3. **Stage 3 — Outer Canyon LBM + Volumetric 5.8 GHz ITU Multipath RF:** Enable Filippova–Hänel nested canyon wake coupling, 33-ray ITU-R P.2040-3 RHCP/LHCP Fresnel + knife-edge diffraction, and Analog NTSC / HDZero 36-slice shaders.
-4. **Stage 4 — *Red Dead Redemption 2* & Optional `QUICKSILVER` Backend:** Port the SPSC host shim to RAGE (`ScriptHookRDR2` `SET_FOCUS_POS_AND_VEL` + shape-test fallback) and add portable C11 `quicksilver_sitl_shim.c`.
+2. **Stage 2 — *Red Dead Redemption 2* Primary Integration (`RDR2.exe` `1.0.1491.50` Vulkan):** Connect `realdrone_rdr2.asi` (`ScriptHookRDR2`) via zero-copy `Z:\dev\shm` SPSC shared memory to native Linux `libfpv-hetero-server` on CCD1, wire `SET_FOCUS_POS_AND_VEL` (`0x25F6EF88664540E2`) dual streaming + `START_SHAPE_TEST_CAPSULE` (`0x28579D1B8F8AAC80`)/static bound caching, and hook `vkQueuePresentKHR` (`MinHook`) for zero-TAA-ghosting `z_near = 5 mm` rolling-shutter rotors & OSD at `2560×1440 @ 144 Hz`.
+3. **Stage 3 — Outer Canyon LBM + Volumetric 5.8 GHz ITU Multipath RF:** Enable Filippova–Hänel nested canyon wake coupling (Saint Denis alleys, river gorges, steam-train wakes), 33-ray ITU-R P.2040-3 RHCP/LHCP Fresnel + knife-edge diffraction, and Analog NTSC / HDZero 36-slice shaders.
+4. **Stage 4 *(Deferred)* — *Cyberpunk 2077* (`RED4ext` + PhysX 3.4.2 + DLSS 4 MFG) & `QUICKSILVER` Backend:** Bring up `cp2077_red4ext` (`PhysX3_x64.dll` Scene 0 `1,024 m`-origin / `PxShape` slot-6 extractor + `sl::kBufferTypeReactiveMaskHint = 36`) once *Cyberpunk 2077* is installed, plus portable C11 `quicksilver_sitl_shim.c`.
 
 ---
 
@@ -106,7 +106,7 @@ RealDrone-FPV/
 │   └── hosts/
 │       ├── cp2077_red4ext/      # Cyberpunk 2077 RED4ext + PhysX 3.4.2 (slot-6/1024m) + DLSS 4 shim
 │       └── rdr2_rage/           # Red Dead Redemption 2 ScriptHookRDR2 .asi + RAGE focus/sweep shim
-├── third_party/                 # 14 pinned submodules + vendored BSD-3-Clause physx-3.4.2 headers
+├── third_party/                 # 16 pinned submodules + vendored BSD-3-Clause physx-3.4.2 headers
 ├── data/                        # SHA-256 verified UIUC Propeller (Vols 1-4) & Selig Airfoil DBs
 ├── references/                  # Local untracked study clones (CyberCraft, cp2077-fpv, gtave-fpv, etc.)
 └── scripts/

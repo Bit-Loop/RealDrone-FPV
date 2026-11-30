@@ -92,7 +92,7 @@ Resolved dynamically at startup via `GetSystemCpuSetInformation` (`LastLevelCach
 | **Plugin Stack** | Native C++20 **`RED4ext.SDK`** + **`ArchiveXL`** + **`Codeware`** client shim (`MIT` IPC boundary to `libfpv-server`). | Native **`ScriptHookRDR2` `.asi`** client shim (`MIT` IPC boundary to `libfpv-server`). |
 | **World Streaming** | V (`PlayerPuppet`) anchors launch spot while `CameraSystem` + predictive observer entity ($\mathbf{p} + 0.5\mathbf{v}$) streams Night City sectors. | Arthur/John anchored at home while `SET_FOCUS_POS_AND_VEL` (`0x25F6EF88664540E2`) + `SET_HD_AREA` streams RAGE sectors (`CLEAR_FOCUS` `0x86CCAF7CE493EFBE` on exit). |
 | **Collision Extraction** | Resolves `PxGetPhysics` (`PhysX3_x64.dll` 3.4.2) using ABI-aligned `PxShape.h` (slot 6 `getReferenceCount()`), `PX_DEFAULT_CLIENT`, and **`1,024 m` Scene 0 origin offset**; extracts `eTRIANGLEMESH`, `eBOX`, `eCONVEXMESH`, `eHEIGHTFIELD` while skipping character capsules. | Prologue-checked RAGE static bound reader paired with patch-proof `START_SHAPE_TEST_CAPSULE` (`0x28579D1B8F8AAC80`) lookahead sweep fan. |
-| **DLSS 4 & OSD** | `z_near = 0.005 m` rotor pass tags `sl::kBufferTypeReactiveMaskHint` (`= 36`) via `slSetTagForFrame`; OSD uses `kBufferTypeUIColorAndAlpha` (`= 23`) or post-MFG swapchain `Present`. | Vulkan/DX12 Streamline `kBufferTypeReactiveMaskHint` (`= 36`) / RAGE TAA stencil + post-Present OSD/RF composite. |
+| **DLSS 4 & OSD** | `z_near = 0.005 m` rotor pass tags `sl::kBufferTypeReactiveMaskHint` (`= 36`) via `slSetTagForFrame`; OSD uses `kBufferTypeUIColorAndAlpha` (`= 23`) or post-MFG swapchain `Present`. | `RDR2.exe` uses RAGE TAA + direct `nvngx_dlss.dll` (`no sl.interposer.dll`); `MinHook` `vkQueuePresentKHR` / `Present` hook renders `z_near = 5 mm` rolling-shutter rotors **post-TAA / post-DLSS** + OSD/RF with zero TAA ghosting. |
 
 ---
 
@@ -128,12 +128,12 @@ To ship cleanly without stalling inside closed-source game processes, implementa
 
 1. **Stage 1 — Standalone `libfpv-hetero` HIL + $64^3$ L2 LBM + Farassat 1A Testbed (`Zero Game Process Dependency`):**
    - Bring up CCD1 pinning, scalable DDR5 arena (`AVX-512` + `AVX2` fallback), `64 kHz` sub-stepped 16-station BEMT + 2-RC sag, `SimITL` (`8 kHz` / `3.2 kHz` + 11-bit ELRS gate + `.bbl` ring), RTX 5070 `8-SM` Green Context $64^3$ `4 kHz` L2 wake, `32 kHz` `JoltPhysics` swept blade chipping, and Farassat 1A "prop bark" inside a fast standalone test harness (<2 s iteration loop).
-2. **Stage 2 — *Cyberpunk 2077* Native Integration (`RED4ext` + PhysX 3.4.2 + DLSS 4 Hooks):**
-   - Connect `cp2077_red4ext` client shim via lock-free SPSC shared memory, bring up the `PhysX3_x64.dll` Scene 0 `1,024 m`-origin chunk extractor (`PxShape` slot-6 safe), `z_near = 0.005 m` CMOS rolling-shutter rotor pass (`kBufferTypeReactiveMaskHint = 36`), and tear-free post-MFG OSD.
+2. **Stage 2 — *Red Dead Redemption 2* Primary Integration (`RDR2.exe` `1.0.1491.50` @ `/run/media/bitloop/DREAD/Red Dead Redemption 2/`):**
+   - Connect `realdrone_rdr2.asi` (`ScriptHookRDR2`) via zero-copy `Z:\dev\shm\realdrone_fpv_shm` SPSC shared memory to native Linux `libfpv-hetero-server` on CCD1, wire `SET_FOCUS_POS_AND_VEL` (`0x25F6EF88664540E2`) dual streaming + `START_SHAPE_TEST_CAPSULE` (`0x28579D1B8F8AAC80`)/static bound caching, and hook `vkQueuePresentKHR` (`MinHook` + `Vulkan-Headers`) for zero-TAA-ghosting `z_near = 0.005 m` CMOS rolling-shutter rotors & OSD at `2560×1440 @ 144 Hz`.
 3. **Stage 3 — Outer Canyon LBM + Volumetric 5.8 GHz ITU Multipath RF:**
-   - Enable the nested world-quantized outer canyon grid (`128³ @ 500 Hz` / `256³ @ 125 Hz`), Filippova–Hänel halo coupling, 33-ray 5.8 GHz RHCP/LHCP Fresnel + knife-edge diffraction ray-marcher, and Analog NTSC / HDZero 36-slice link shaders.
-4. **Stage 4 — *Red Dead Redemption 2* (`ScriptHookRDR2`) & Optional `QUICKSILVER` Backend:**
-   - Port the proven SPSC host shim to RAGE (`SET_FOCUS_POS_AND_VEL` + `START_SHAPE_TEST_CAPSULE` fallback) and wire the portable C11 `quicksilver_sitl_shim.c` into `FpvFirmwareVTable`.
+   - Enable the nested world-quantized outer canyon grid (`128³ @ 500 Hz` / `256³ @ 125 Hz` across Saint Denis alleys, saloons, river gorges, and steam-train wakes), Filippova–Hänel halo coupling, 33-ray 5.8 GHz RHCP/LHCP Fresnel + knife-edge diffraction ray-marcher, and Analog NTSC / HDZero 36-slice link shaders.
+4. **Stage 4 *(Deferred until Cyberpunk install)* — *Cyberpunk 2077* (`RED4ext` + PhysX 3.4.2 + DLSS 4 MFG) & `QUICKSILVER` Backend:**
+   - Bring up `cp2077_red4ext` (`PhysX3_x64.dll` Scene 0 `1,024 m`-origin / `PxShape` slot-6 extractor + `sl::kBufferTypeReactiveMaskHint = 36` + post-MFG OSD) and wire the portable C11 `quicksilver_sitl_shim.c` into `FpvFirmwareVTable`.
 
 ### Explicit Non-Goals (Cut Spec Creep)
 - **No redundant byte-level UART CRSF serializer/parser:** `SimITL` `#undef`s `USE_SERIALRX_CRSF`; 11-bit quantization + `SimITL`'s patched `rxRcFrameStatus` achieves bit-identical Betaflight `rc_smoothing` behavior with zero dead protocol code.

@@ -1,4 +1,4 @@
-# `src/hosts/cp2077_red4ext/` — *Cyberpunk 2077* Host Client Shim (REDengine 4 / DX12, Stage 2)
+# `src/hosts/cp2077_red4ext/` — *Cyberpunk 2077* Host Client Shim (REDengine 4 / DX12, Deferred to Stage 4)
 
 Runs on **CCD0** (`MIT OR GPL-3.0` split-process client) alongside *Cyberpunk 2077*:
 - Native C++20 `RED4ext.SDK` + `ArchiveXL` + `Codeware` integration; confines game default CPU sets to CCD0 (`LastLevelCacheIndex` of LP0).

@@ -36,7 +36,7 @@ init_submodules_v4() {
   done
 }
 
-echo "[1/4] Initializing 14 top-level Git submodules over IPv4..."
+echo "[1/4] Initializing 16 top-level Git submodules over IPv4..."
 init_submodules_v4 "."
 
 echo "[2/4] Initializing 6 nested libfpv submodules over IPv4 (SimITL, Betaflight 2025.12, SDL3, libwebsockets, fmt, imgui)..."
