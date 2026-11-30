@@ -190,9 +190,6 @@ target_include_directories(libfpv_hetero_headers INTERFACE
 target_compile_definitions(libfpv_hetero_headers INTERFACE
   REALDRONE_DATA_DIR="${REALDRONE_DATA_DIR}"
 )
-if(REALDRONE_ENABLE_CUDA)
-  target_compile_definitions(libfpv_hetero_headers INTERFACE REALDRONE_HAS_CUDA=1)
-endif()
 
 # Helper function applying C/C++ warnings cleanly without leaking to NVCC
 function(realdrone_configure_cxx_target target_name enable_simd)
@@ -289,6 +286,7 @@ if(REALDRONE_ENABLE_CUDA AND _HAVE_GPU_CUDA)
   target_link_libraries(libfpv_hetero_gpu_cuda
     PUBLIC libfpv_hetero_headers CUDA::cudart
   )
+  target_compile_definitions(libfpv_hetero_gpu_cuda PUBLIC REALDRONE_HAS_CUDA=1)
   target_compile_options(libfpv_hetero_gpu_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
   )
