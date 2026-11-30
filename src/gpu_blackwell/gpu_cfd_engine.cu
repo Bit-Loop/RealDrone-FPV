@@ -31,6 +31,18 @@ inline int32_t ClampShift(int32_t delta, int32_t max_abs) noexcept {
     return std::max(-max_abs, std::min(max_abs, delta));
 }
 
+inline Vec3f SafeUnitAxis(const Vec3f& v) noexcept {
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+        return Vec3f{0.0f, 0.0f, 1.0f};
+    }
+    const float len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
+    if (len_sq <= 1e-12f) {
+        return Vec3f{0.0f, 0.0f, 1.0f};
+    }
+    const float inv = 1.0f / std::sqrt(len_sq);
+    return Vec3f{v.x * inv, v.y * inv, v.z * inv};
+}
+
 } // namespace
 
 struct GpuCfdEngine::Impl {
@@ -62,6 +74,8 @@ struct GpuCfdEngine::Impl {
     uint64_t              step_count      = 0ULL;
     float                 last_inner_us   = 0.0f;
     float                 last_outer_us   = 0.0f;
+    Vec3f                 drone_ant_dir   = Vec3f{0.0f, 0.0f, 1.0f};
+    Vec3f                 pilot_ant_dir   = Vec3f{0.0f, 0.0f, 1.0f};
 
     cudaDeviceProp        dev_prop{};
 
@@ -181,8 +195,10 @@ bool GpuCfdEngine::initialize(const GpuCfdConfig& cfg) {
     impl_->h_ctrl->brick_voxel_size_m   = cfg.brick_voxel_size_m;
     impl_->h_ctrl->drone_pos_world      = cfg.initial_drone_pos;
     impl_->h_ctrl->pilot_pos_world      = cfg.initial_pilot_pos;
-    impl_->h_ctrl->drone_ant_dir_world  = Vec3f{0.0f, 0.0f, 1.0f};
-    impl_->h_ctrl->pilot_ant_dir_world  = Vec3f{0.0f, 0.0f, 1.0f};
+    impl_->drone_ant_dir          = Vec3f{0.0f, 0.0f, 1.0f};
+    impl_->pilot_ant_dir          = Vec3f{0.0f, 0.0f, 1.0f};
+    impl_->h_ctrl->drone_ant_dir_world  = impl_->drone_ant_dir;
+    impl_->h_ctrl->pilot_ant_dir_world  = impl_->pilot_ant_dir;
     impl_->h_ctrl->tx_power_dbm         = cfg.tx_power_dbm;
     impl_->h_ctrl->carrier_freq_ghz     = cfg.carrier_freq_ghz;
     impl_->h_ctrl->tx_axial_ratio_db    = cfg.tx_axial_ratio_db;
@@ -381,14 +397,11 @@ bool GpuCfdEngine::stepInner4kHz(
         upload_cnt  = std::min(dirty_brick_count, impl_->h_bricks_cap);
         target_bank = impl_->active_bank ^ 1u;
         std::memcpy(impl_->h_bricks, dirty_bricks_opt, static_cast<size_t>(upload_cnt) * sizeof(SdfMaterialBrick));
-        impl_->active_bank = target_bank;
-        impl_->bank_brick_cnt[target_bank] = upload_cnt;
-        impl_->outer_solid_bits_dirty = true;
     }
 
     // 3. Populate pinned control block, actuator splat, and 64-station probe query positions
     impl_->h_ctrl->ambient_wind          = ambient_wind_mps;
-    impl_->h_ctrl->active_brick_bank     = impl_->active_bank;
+    impl_->h_ctrl->active_brick_bank     = target_bank;
     impl_->h_ctrl->brick_upload_count    = upload_cnt;
     impl_->h_ctrl->timestep_parity       = impl_->inner_parity;
     impl_->h_ctrl->outer_timestep_parity = impl_->outer_parity;
@@ -396,6 +409,8 @@ bool GpuCfdEngine::stepInner4kHz(
     impl_->h_ctrl->run_rf_this_tick      = run_rf ? 1u : 0u;
     impl_->h_ctrl->drone_pos_world       = drone_pos_world;
     impl_->h_ctrl->pilot_pos_world       = pilot_pos_world;
+    impl_->h_ctrl->drone_ant_dir_world   = impl_->drone_ant_dir;
+    impl_->h_ctrl->pilot_ant_dir_world   = impl_->pilot_ant_dir;
     impl_->h_ctrl->sim_step_index        = impl_->step_count;
 
     if (splat_opt) {
@@ -413,6 +428,12 @@ bool GpuCfdEngine::stepInner4kHz(
     if (!impl_->setCudaError("LaunchStepWithBrickStream",
                              LaunchStepWithBrickStream(impl_->eng, impl_->h_bricks, upload_cnt, target_bank))) {
         return false;
+    }
+
+    if (upload_cnt > 0u) {
+        impl_->active_bank = target_bank;
+        impl_->bank_brick_cnt[target_bank] = upload_cnt;
+        impl_->outer_solid_bits_dirty = true;
     }
 
     // Advance inner Esoteric-Pull parity for next tick
@@ -501,21 +522,38 @@ bool GpuCfdEngine::stepOuterOnce(float* out_elapsed_us) {
         return false;
     }
 
-    cudaEventRecord(impl_->ev_prof_start, impl_->eng.sim_stream);
+    if (!impl_->setCudaError("cudaEventRecord(outer_start)",
+                             cudaEventRecord(impl_->ev_prof_start, impl_->eng.sim_stream))) {
+        return false;
+    }
     if (!impl_->setCudaError("LaunchStepOuterLbm", LaunchStepOuterLbm(impl_->eng, impl_->eng.sim_stream))) {
         return false;
     }
-    cudaEventRecord(impl_->ev_prof_stop, impl_->eng.sim_stream);
+    if (!impl_->setCudaError("cudaEventRecord(outer_stop)",
+                             cudaEventRecord(impl_->ev_prof_stop, impl_->eng.sim_stream))) {
+        return false;
+    }
     if (!impl_->setCudaError("cudaEventSynchronize(outer)", cudaEventSynchronize(impl_->ev_prof_stop))) {
         return false;
     }
 
     float ms = 0.0f;
-    cudaEventElapsedTime(&ms, impl_->ev_prof_start, impl_->ev_prof_stop);
+    if (!impl_->setCudaError("cudaEventElapsedTime(outer)",
+                             cudaEventElapsedTime(&ms, impl_->ev_prof_start, impl_->ev_prof_stop))) {
+        return false;
+    }
     impl_->last_outer_us = ms * 1000.0f;
     impl_->outer_parity ^= 1u;
     if (out_elapsed_us) *out_elapsed_us = impl_->last_outer_us;
     return true;
+}
+
+void GpuCfdEngine::setAntennaDirections(
+    const Vec3f& drone_ant_dir_world,
+    const Vec3f& pilot_ant_dir_world) noexcept
+{
+    impl_->drone_ant_dir = SafeUnitAxis(drone_ant_dir_world);
+    impl_->pilot_ant_dir = SafeUnitAxis(pilot_ant_dir_world);
 }
 
 bool GpuCfdEngine::solveRf58GHz(
@@ -530,10 +568,12 @@ bool GpuCfdEngine::solveRf58GHz(
     }
     impl_->waitPendingStep();
 
-    impl_->h_ctrl->drone_pos_world   = drone_pos_world;
-    impl_->h_ctrl->pilot_pos_world   = pilot_pos_world;
-    impl_->h_ctrl->active_brick_bank = impl_->active_bank;
-    impl_->h_ctrl->sim_step_index    = impl_->step_count;
+    impl_->h_ctrl->drone_pos_world     = drone_pos_world;
+    impl_->h_ctrl->pilot_pos_world     = pilot_pos_world;
+    impl_->h_ctrl->drone_ant_dir_world = impl_->drone_ant_dir;
+    impl_->h_ctrl->pilot_ant_dir_world = impl_->pilot_ant_dir;
+    impl_->h_ctrl->active_brick_bank   = impl_->active_bank;
+    impl_->h_ctrl->sim_step_index      = impl_->step_count;
 
     if (!impl_->setCudaError("cudaMemcpyAsync(ctrl_rf)",
                              cudaMemcpyAsync(impl_->eng.d_ctrl, impl_->h_ctrl, sizeof(SimControlBlock),
@@ -620,6 +660,8 @@ bool GpuCfdEngine::resetFlowField(const Vec3f& drone_pos_world, const Vec3f& amb
     impl_->h_ctrl->outer_origin          = ComputeQuantizedOrigin(drone_pos_world, impl_->h_ctrl->dx_outer_m, impl_->eng.outer_dim);
     impl_->h_ctrl->outer_delta           = Vec3i{0, 0, 0};
     impl_->h_ctrl->ambient_wind          = ambient_wind_mps;
+    impl_->h_ctrl->drone_pos_world       = drone_pos_world;
+    impl_->h_ctrl->active_brick_bank     = impl_->active_bank;
     impl_->h_ctrl->timestep_parity       = 0u;
     impl_->h_ctrl->outer_timestep_parity = 0u;
     impl_->h_ctrl->brick_upload_count    = 0u;

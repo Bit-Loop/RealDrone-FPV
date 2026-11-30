@@ -105,6 +105,12 @@ public:
     // Explicitly executes one outer canyon LBM step on the Green Context stream (for benchmarks/tests).
     bool stepOuterOnce(float* out_elapsed_us = nullptr);
 
+    // Sets world-space VTX (drone) and VRX (pilot) dipole/cloverleaf antenna axis unit vectors
+    // for the 5.8 GHz toroidal elevation pattern (default {0, 0, 1} vertical mast).
+    void setAntennaDirections(
+        const Vec3f& drone_ant_dir_world,
+        const Vec3f& pilot_ant_dir_world) noexcept;
+
     // Explicitly evaluates the 33-ray 5.8 GHz multipath RF solver (and optional 512x512 RGBA16F map).
     bool solveRf58GHz(
         const Vec3f&    drone_pos_world,

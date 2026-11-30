@@ -8,6 +8,11 @@
 //   6. Live RTX 5070 Balanced128 (500 Hz) & HighDomain256 (125 Hz) step latency & throughput benchmark
 //   7. Exact ITU-R P.2040-3 Table 3 5.800 GHz permittivity & |R(0)| dB + RHCP/LHCP + Knife-Edge L_KE_dB
 //   8. Live 33-ray GPU RF ray-marching over Concrete/Metal SdfMaterialBricks + 512x512 RGBA16F link map
+//   9. Simultaneous Inner+Outer sliding-torus parity, non-outer brick sync & odd-parity upload regressions
+//  10. 3D bidirectional inverted thrust reversal wake stability (< 30 ms reversals + NaN splat guard)
+//  11. Trilinear wake probe spatial smoothness across cell boundaries & wall-normal dp/dn = 0 pressure
+//  12. Coanda vertical wall suction, zero opposite-face wrap-around, & ground-effect recirculation
+//  13. 5.8 GHz dipole/cloverleaf toroidal null (-10 dB overhead/underneath) & sub-brick RF smoothness
 
 #include "gpu_blackwell/fp16s_lbm.cuh"
 #include "gpu_blackwell/gpu_cfd_engine.h"
@@ -881,6 +886,566 @@ void TestSlidingTorusParityAndBrickSyncRegressions() {
     }
 }
 
+// =============================================================================
+// Test 10: 3D Bidirectional Inverted Thrust Reversal Wake Stability (< 30 ms!)
+// =============================================================================
+void Test3DReverseThrustWakeStability() {
+    std::printf("\n=== [Test 10] 3D Bidirectional Inverted Thrust Reversal Stability ===\n");
+    GpuCfdEngine eng;
+    GpuCfdConfig cfg{};
+    cfg.outer_tier        = OuterGridTier::Balanced128;
+    cfg.initial_drone_pos = Vec3f{0.0f, 0.0f, 2.0f};
+    cfg.initial_pilot_pos = Vec3f{0.0f, -15.0f, 1.6f};
+    cfg.ambient_wind_mps  = Vec3f{1.0f, 0.0f, 0.0f};
+    cfg.enable_outer_grid = true;
+    cfg.enable_rf_solver  = false;
+    CHECK_TRUE(eng.initialize(cfg), "Test 10 init failed: %s", eng.lastError().c_str());
+
+    Vec3f probe_below[kWakeProbeStations];
+    Vec3f probe_above[kWakeProbeStations];
+    MakeQuadProbePositions(cfg.initial_drone_pos, -0.06f, probe_below);
+    MakeQuadProbePositions(cfg.initial_drone_pos, +0.08f, probe_above);
+    RotorWakeProbe64 probe_out{};
+    GpuStepDiagnostics diag{};
+
+    float peak_ma_all = 0.0f;
+    uint64_t step_idx = 0u;
+
+    auto mean_uz = [](const RotorWakeProbe64& p) {
+        float sum = 0.0f;
+        for (int i = 0; i < kWakeProbeStations; ++i) sum += p.wake_vel_world_mps[i].z;
+        return sum / static_cast<float>(kWakeProbeStations);
+    };
+
+    // Phase 1: 200 steps (50 ms) strong normal +16 N thrust -> downward (-Z) wake
+    for (int s = 0; s < 200; ++s, ++step_idx) {
+        const RotorActuatorSplat64 splat = MakeQuadHoverSplat(cfg.initial_drone_pos, +16.0f, step_idx);
+        CHECK_TRUE(eng.stepInner4kHz(cfg.initial_drone_pos, cfg.initial_pilot_pos, cfg.ambient_wind_mps,
+                                     &splat, probe_below, &probe_out, nullptr, nullptr, 0u, (s == 199)),
+                   "Test 10 phase 1 step failed");
+    }
+    const float uz_downwash = mean_uz(probe_out);
+    CHECK_TRUE(eng.computeDiagnostics(1.85f, diag), "Test 10 phase 1 diag failed");
+    peak_ma_all = std::max(peak_ma_all, diag.max_lattice_mach);
+    CHECK_TRUE(diag.nan_count == 0u, "Phase 1 NaN detected (%u)", diag.nan_count);
+    CHECK_TRUE(diag.max_lattice_mach <= 0.40f, "Phase 1 Ma_lat %.4f > 0.40", diag.max_lattice_mach);
+    CHECK_TRUE(uz_downwash < -2.5f, "Expected strong -Z downwash < -2.5 m/s, got %.3f", uz_downwash);
+
+    // Phase 2: Rapid 3D reversal (+16 N -> -24 N in 60 steps = 15 ms < 30 ms!) + 160 steps sustained upwash
+    for (int s = 0; s < 220; ++s, ++step_idx) {
+        const float alpha = std::min(1.0f, static_cast<float>(s) / 60.0f);
+        const float thrust_n = 16.0f * (1.0f - alpha) + (-24.0f) * alpha;
+        RotorActuatorSplat64 splat = MakeQuadHoverSplat(cfg.initial_drone_pos, thrust_n, step_idx);
+        // Inject a hostile NaN station on step 30 to confirm kernel sanitization!
+        if (s == 30) {
+            splat.force_world_n[0] = Vec3f{NAN, INFINITY, -NAN};
+        }
+        const bool sync_now = (s == 60 || s == 119 || s == 219);
+        CHECK_TRUE(eng.stepInner4kHz(cfg.initial_drone_pos, cfg.initial_pilot_pos, cfg.ambient_wind_mps,
+                                     &splat, probe_above, &probe_out, nullptr, nullptr, 0u, sync_now),
+                   "Test 10 phase 2 step failed");
+        if (sync_now) {
+            CHECK_TRUE(eng.computeDiagnostics(2.15f, diag), "Test 10 phase 2 diag failed");
+            peak_ma_all = std::max(peak_ma_all, diag.max_lattice_mach);
+            CHECK_TRUE(diag.nan_count == 0u, "Phase 2 NaN detected at s=%d (%u)", s, diag.nan_count);
+            CHECK_TRUE(diag.max_lattice_mach <= 0.40f, "Phase 2 Ma_lat %.4f > 0.40 at s=%d", diag.max_lattice_mach, s);
+            CHECK_TRUE(probe_out.max_lattice_mach <= 0.40f, "Phase 2 probe Ma_lat %.4f > 0.40", probe_out.max_lattice_mach);
+        }
+    }
+    const float uz_upwash = mean_uz(probe_out);
+    CHECK_TRUE(uz_upwash > +3.0f, "Expected reversed +Z upwash > +3.0 m/s, got %.3f", uz_upwash);
+
+    // Phase 3: Instantaneous hard step-flip slam (-32 N -> +32 N -> -32 N every 40 steps = 10 ms!)
+    for (int s = 0; s < 160; ++s, ++step_idx) {
+        const float thrust_n = ((s / 40) % 2 == 0) ? +32.0f : -32.0f;
+        const RotorActuatorSplat64 splat = MakeQuadHoverSplat(cfg.initial_drone_pos, thrust_n, step_idx);
+        const bool sync_now = ((s % 40) == 39);
+        CHECK_TRUE(eng.stepInner4kHz(cfg.initial_drone_pos, cfg.initial_pilot_pos, cfg.ambient_wind_mps,
+                                     &splat, probe_below, &probe_out, nullptr, nullptr, 0u, sync_now),
+                   "Test 10 phase 3 slam step failed");
+        if (sync_now) {
+            CHECK_TRUE(eng.computeDiagnostics(2.0f, diag), "Test 10 phase 3 diag failed");
+            peak_ma_all = std::max(peak_ma_all, diag.max_lattice_mach);
+            CHECK_TRUE(diag.nan_count == 0u, "Phase 3 slam NaN detected at s=%d", s);
+            CHECK_TRUE(diag.max_lattice_mach <= 0.40f, "Phase 3 slam Ma_lat %.4f > 0.40", diag.max_lattice_mach);
+        }
+    }
+
+    // Phase 4: Return to +16 N normal hover -> verify wake cleanly returns to -Z downwash
+    for (int s = 0; s < 160; ++s, ++step_idx) {
+        const RotorActuatorSplat64 splat = MakeQuadHoverSplat(cfg.initial_drone_pos, +16.0f, step_idx);
+        CHECK_TRUE(eng.stepInner4kHz(cfg.initial_drone_pos, cfg.initial_pilot_pos, cfg.ambient_wind_mps,
+                                     &splat, probe_below, &probe_out, nullptr, nullptr, 0u, (s == 159)),
+                   "Test 10 phase 4 recovery failed");
+    }
+    const float uz_recovered = mean_uz(probe_out);
+    CHECK_TRUE(eng.computeDiagnostics(1.85f, diag), "Test 10 phase 4 diag failed");
+    peak_ma_all = std::max(peak_ma_all, diag.max_lattice_mach);
+    std::printf("  3D Reversal: downwash=%.2f m/s -> inverted_upwash=+%.2f m/s -> slam_recovery=%.2f m/s | "
+                "peak_Ma_lat=%.4f, nan=%u\n",
+                uz_downwash, uz_upwash, uz_recovered, peak_ma_all, diag.nan_count);
+    CHECK_TRUE(diag.nan_count == 0u, "Phase 4 NaN detected");
+    CHECK_TRUE(peak_ma_all <= 0.40f, "Peak Ma_lat %.4f exceeded 0.40 during 3D reversals", peak_ma_all);
+    CHECK_TRUE(uz_recovered < -2.0f, "Expected recovered downwash < -2.0 m/s, got %.3f", uz_recovered);
+}
+
+// =============================================================================
+// Test 11: Trilinear Wake Probe Spatial Smoothness (Zero Voxel-Staircase Jitter)
+// =============================================================================
+void TestTrilinearWakeProbeSmoothness() {
+    std::printf("\n=== [Test 11] Trilinear Wake Probe Spatial Smoothness & Wall dp/dn=0 ===\n");
+    const Vec3f hover_pos{0.0f, 0.0f, 0.30f};
+    GpuCfdEngine eng;
+    GpuCfdConfig cfg{};
+    cfg.outer_tier         = OuterGridTier::Balanced128;
+    cfg.initial_drone_pos  = hover_pos;
+    cfg.brick_voxel_size_m = 0.125f;
+    cfg.enable_outer_grid  = false;
+    cfg.enable_rf_solver   = false;
+    CHECK_TRUE(eng.initialize(cfg), "Test 11 init failed: %s", eng.lastError().c_str());
+
+    const auto floor_bricks = BuildFlatFloorBricks(cfg.brick_voxel_size_m, 0.0f, 2.0f, ItuMaterialId::Concrete);
+    CHECK_TRUE(eng.uploadSdfBricks(floor_bricks.data(), static_cast<uint32_t>(floor_bricks.size())),
+               "Test 11 floor upload failed");
+
+    // 11A: Line sweep crossing 4 consecutive 0.05 m LBM cell faces in 3.17 mm increments through rotor jet
+    Vec3f sweep_x[kWakeProbeStations];
+    for (int i = 0; i < kWakeProbeStations; ++i) {
+        const float x = -0.10f + 0.20f * (static_cast<float>(i) / static_cast<float>(kWakeProbeStations - 1));
+        sweep_x[i] = Vec3f{x, 0.08f, 0.23f};
+    }
+
+    RotorWakeProbe64 probe_x{};
+    for (int s = 0; s < 240; ++s) {
+        const RotorActuatorSplat64 splat = MakeQuadHoverSplat(hover_pos, 10.0f, static_cast<uint64_t>(s));
+        CHECK_TRUE(eng.stepInner4kHz(hover_pos, cfg.initial_pilot_pos, Vec3f{}, &splat,
+                                     sweep_x, &probe_x, nullptr, nullptr, 0u, (s == 239)),
+                   "Test 11A step failed");
+    }
+
+    float min_uz = 1e9f, max_uz = -1e9f;
+    float max_step_duz = 0.0f;
+    int subcell_nonzero_deltas = 0;
+    for (int i = 0; i < kWakeProbeStations; ++i) {
+        const float uz = probe_x.wake_vel_world_mps[i].z;
+        CHECK_TRUE(std::isfinite(uz), "Test 11A non-finite probe velocity at i=%d", i);
+        min_uz = std::min(min_uz, uz);
+        max_uz = std::max(max_uz, uz);
+        if (i > 0) {
+            const float du = std::fabs(uz - probe_x.wake_vel_world_mps[i - 1].z);
+            max_step_duz = std::max(max_step_duz, du);
+            if (du > 1e-3f) ++subcell_nonzero_deltas;
+        }
+    }
+    const float uz_span = max_uz - min_uz;
+    std::printf("  [11A X-sweep 64 pts / 0.20 m] uz=[%.2f, %.2f] m/s (span=%.2f), max_step_duz=%.4f m/s, "
+                "nonzero_subcell_steps=%d/63\n",
+                min_uz, max_uz, uz_span, max_step_duz, subcell_nonzero_deltas);
+    CHECK_TRUE(uz_span > 1.5f, "Expected strong wake shear profile (> 1.5 m/s span), got %.3f", uz_span);
+    CHECK_TRUE(max_step_duz < 0.20f * uz_span && max_step_duz < 0.80f,
+               "Voxel-staircase jitter detected in wake probe! max_step_duz=%.4f (span=%.3f)", max_step_duz, uz_span);
+    CHECK_TRUE(subcell_nonzero_deltas >= 45,
+               "Expected smooth sub-voxel interpolation across >=45/63 intervals, got %d", subcell_nonzero_deltas);
+
+    // 11B: Vertical Z-sweep right down to the solid floor (z = 0.025..0.275 m) verifying smooth dp/dn = 0 pressure
+    Vec3f sweep_z[kWakeProbeStations];
+    for (int i = 0; i < kWakeProbeStations; ++i) {
+        const float z = 0.025f + 0.25f * (static_cast<float>(i) / static_cast<float>(kWakeProbeStations - 1));
+        sweep_z[i] = Vec3f{0.08f, 0.08f, z};
+    }
+    RotorWakeProbe64 probe_z{};
+    const RotorActuatorSplat64 splat = MakeQuadHoverSplat(hover_pos, 10.0f, 240u);
+    CHECK_TRUE(eng.stepInner4kHz(hover_pos, cfg.initial_pilot_pos, Vec3f{}, &splat,
+                                 sweep_z, &probe_z, nullptr, nullptr, 0u, true),
+               "Test 11B probe step failed");
+
+    float max_step_dp = 0.0f;
+    for (int i = 0; i < kWakeProbeStations; ++i) {
+        CHECK_TRUE(std::isfinite(probe_z.pressure_delta_pa[i]), "Test 11B non-finite pressure at i=%d", i);
+        if (i > 0) {
+            max_step_dp = std::max(max_step_dp, std::fabs(probe_z.pressure_delta_pa[i] - probe_z.pressure_delta_pa[i - 1]));
+        }
+    }
+    const float dp_floor_adj = probe_z.pressure_delta_pa[1];  // z ~ 0.029 m (right above floor)
+    const float dp_one_cell  = probe_z.pressure_delta_pa[12]; // z ~ 0.073 m
+    std::printf("  [11B Z-sweep above floor] dp(z=0.029m)=%.2f Pa, dp(z=0.073m)=%.2f Pa, max_step_dp=%.2f Pa\n",
+                dp_floor_adj, dp_one_cell, max_step_dp);
+    CHECK_TRUE(dp_floor_adj > 5.0f && dp_floor_adj >= 0.70f * dp_one_cell,
+               "Wall-adjacent pressure dropped artificially near solid floor (%.2f vs %.2f Pa)",
+               dp_floor_adj, dp_one_cell);
+    CHECK_TRUE(max_step_dp < 15.0f, "Expected smooth vertical pressure transition, got max_step_dp=%.2f Pa", max_step_dp);
+}
+
+// =============================================================================
+// Test 12: Coanda Vertical Wall Suction, No Torus-Wrap Wall Ghost, & Ground Recirculation
+// =============================================================================
+void TestCoandaWallAndGroundRecirculation() {
+    std::printf("\n=== [Test 12] Coanda Vertical Wall Suction & Ground-Effect Recirculation ===\n");
+
+    // 12A: Vertical wall at x <= 0.0 m; hover close beside wall at x = 0.22 m
+    {
+        const Vec3f hover_pos{0.22f, 0.0f, 1.50f};
+        Vec3f probe_pts[kWakeProbeStations];
+        // Stations  0..15: wall-side gap (x = 0.05 m, 17 cm from drone CoM, 5 cm from wall)
+        // Stations 16..31: symmetric open-air side (x = 0.39 m, 17 cm from drone CoM on +X open side)
+        // Stations 32..63: downwash jet centerline below drone (x = 0.22 m, z in [1.10, 1.35])
+        for (int i = 0; i < 16; ++i) {
+            const float fy = static_cast<float>(i % 4) / 3.0f - 0.5f;
+            const float fz = static_cast<float>(i / 4) / 3.0f;
+            probe_pts[i]      = Vec3f{0.05f, fy * 0.20f, 1.15f + fz * 0.30f};
+            probe_pts[16 + i] = Vec3f{0.39f, fy * 0.20f, 1.15f + fz * 0.30f};
+        }
+        for (int i = 0; i < 32; ++i) {
+            const float fy = static_cast<float>(i % 4) / 3.0f - 0.5f;
+            const float fz = static_cast<float>(i / 4) / 7.0f;
+            probe_pts[32 + i] = Vec3f{0.22f, fy * 0.20f, 1.10f + fz * 0.25f};
+        }
+
+        auto run_wall_case = [&](bool with_wall, float& out_wall_side_dp, float& out_open_side_dp,
+                                 float& out_jet_ux, float& out_far_edge_ux, GpuStepDiagnostics& out_diag) {
+            GpuCfdEngine eng;
+            GpuCfdConfig cfg{};
+            cfg.outer_tier         = OuterGridTier::Balanced128;
+            cfg.initial_drone_pos  = hover_pos;
+            cfg.brick_voxel_size_m = 0.125f;
+            cfg.enable_outer_grid  = false;
+            cfg.enable_rf_solver   = false;
+            CHECK_TRUE(eng.initialize(cfg), "Test 12A init failed");
+
+            if (with_wall) {
+                const auto wall_bricks = BuildBoxSdfBricks(
+                    cfg.brick_voxel_size_m, Vec3f{-2.0f, -2.5f, -0.5f}, Vec3f{0.0f, 2.5f, 3.5f}, ItuMaterialId::Concrete);
+                CHECK_TRUE(eng.uploadSdfBricks(wall_bricks.data(), static_cast<uint32_t>(wall_bricks.size())),
+                           "Test 12A wall upload failed");
+            }
+
+            RotorWakeProbe64 probe_out{};
+            for (int s = 0; s < 360; ++s) {
+                const RotorActuatorSplat64 splat = MakeQuadHoverSplat(hover_pos, 11.0f, static_cast<uint64_t>(s));
+                CHECK_TRUE(eng.stepInner4kHz(hover_pos, cfg.initial_pilot_pos, Vec3f{}, &splat,
+                                             probe_pts, &probe_out, nullptr, nullptr, 0u, (s == 359)),
+                           "Test 12A step failed");
+            }
+            CHECK_TRUE(eng.computeDiagnostics(1.30f, out_diag), "Test 12A diag failed");
+
+            float sum_dp_w = 0.0f, sum_dp_o = 0.0f, sum_ux = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                sum_dp_w += probe_out.pressure_delta_pa[i];
+                sum_dp_o += probe_out.pressure_delta_pa[16 + i];
+            }
+            for (int i = 32; i < 64; ++i) sum_ux += probe_out.wake_vel_world_mps[i].x;
+            out_wall_side_dp = sum_dp_w / 16.0f;
+            out_open_side_dp = sum_dp_o / 16.0f;
+            out_jet_ux       = sum_ux / 32.0f;
+
+            // Also verify opposite open +X boundary (lx = 62) has ZERO phantom wrap-around bounce-back!
+            Vec3f far_probe[kWakeProbeStations];
+            const float far_x = (static_cast<float>(eng.innerOrigin().x) + 61.5f) * kInnerDxMeters;
+            for (int i = 0; i < kWakeProbeStations; ++i) {
+                far_probe[i] = Vec3f{far_x, 0.0f, hover_pos.z};
+            }
+            const Vec3f wind_x{10.0f, 0.0f, 0.0f};
+            for (int s = 0; s < 80; ++s) {
+                CHECK_TRUE(eng.stepInner4kHz(hover_pos, cfg.initial_pilot_pos, wind_x, nullptr,
+                                             far_probe, &probe_out, nullptr, nullptr, 0u, (s == 79)),
+                           "Test 12A far-edge check failed");
+            }
+            out_far_edge_ux = probe_out.wake_vel_world_mps[0].x;
+        };
+
+        float dp_w_free = 0.0f, dp_o_free = 0.0f, ux_free = 0.0f, far_free = 0.0f;
+        float dp_w_wall = 0.0f, dp_o_wall = 0.0f, ux_wall = 0.0f, far_wall = 0.0f;
+        GpuStepDiagnostics diag_free{}, diag_wall{};
+        run_wall_case(false, dp_w_free, dp_o_free, ux_free, far_free, diag_free);
+        run_wall_case(true,  dp_w_wall, dp_o_wall, ux_wall, far_wall, diag_wall);
+
+        std::printf("  [12A Coanda Wall] Free: dp(L/R)=(%.2f, %.2f) Pa, jet_ux=%.3f m/s, far_open_ux=%.2f | "
+                    "Wall: dp(L/R)=(%.2f, %.2f) Pa, jet_ux=%.3f m/s, far_open_ux=%.2f, solids=%u, nan=%u, Ma=%.4f\n",
+                    dp_w_free, dp_o_free, ux_free, far_free,
+                    dp_w_wall, dp_o_wall, ux_wall, far_wall,
+                    diag_wall.solid_cell_count, diag_wall.nan_count, diag_wall.max_lattice_mach);
+
+        CHECK_TRUE(diag_wall.nan_count == 0u && diag_wall.max_lattice_mach <= 0.40f,
+                   "Test 12A wall stability violated (nan=%u, Ma=%.4f)", diag_wall.nan_count, diag_wall.max_lattice_mach);
+        CHECK_TRUE(diag_wall.solid_cell_count > 10000u, "Expected solid wall cells > 10000");
+        // Free air must be laterally symmetric; beside the -X wall, restricted entrainment creates
+        // low-pressure wall-side suction (dp_wall < 0, asymmetric vs open side) and deflects the
+        // downwash jet strongly toward the -X wall (Coanda attachment: ux_wall < ux_free - 0.5 m/s).
+        CHECK_TRUE(std::fabs(ux_free) < 0.15f && std::fabs(dp_w_free - dp_o_free) < 1.0f,
+                   "Expected symmetric free-air baseline (ux=%.3f, dp_L=%.2f, dp_R=%.2f)", ux_free, dp_w_free, dp_o_free);
+        CHECK_TRUE(dp_w_wall < -2.0f && ux_wall < ux_free - 0.50f,
+                   "Expected Coanda wall suction & wallward jet attachment (dp_w=%.2f, ux %.3f vs %.3f)",
+                   dp_w_wall, ux_wall, ux_free);
+        // Opposite open +X boundary must remain open (zero phantom wrap-around solid from lx=0 wall!)
+        CHECK_TRUE(std::fabs(far_wall - far_free) < 1.5f && far_wall > 5.0f,
+                   "Detected phantom wrap-around boundary interference on opposite +X face (wall=%.2f vs free=%.2f)",
+                   far_wall, far_free);
+    }
+
+    // 12B: Ground-effect radial wall-jet outflow & outer toroidal recirculation ring
+    {
+        const Vec3f hover_pos{0.0f, 0.0f, 0.25f};
+        Vec3f probe_pts[kWakeProbeStations];
+        // Stations 0..31: inner ring at r = 0.30 m, z = 0.06 m (radial wall-jet above floor)
+        // Stations 32..63: outer ring at r = 0.65 m, z = 0.20 m (upward recirculation vortex curl)
+        for (int i = 0; i < 32; ++i) {
+            const float ang = kTwoPiF * static_cast<float>(i) / 32.0f;
+            probe_pts[i]      = Vec3f{0.30f * std::cos(ang), 0.30f * std::sin(ang), 0.06f};
+            probe_pts[32 + i] = Vec3f{0.65f * std::cos(ang), 0.65f * std::sin(ang), 0.20f};
+        }
+
+        auto run_ground_case = [&](bool with_floor, float& out_ur_walljet, float& out_uz_recirc,
+                                   GpuStepDiagnostics& out_diag) {
+            GpuCfdEngine eng;
+            GpuCfdConfig cfg{};
+            cfg.outer_tier         = OuterGridTier::Balanced128;
+            cfg.initial_drone_pos  = hover_pos;
+            cfg.brick_voxel_size_m = 0.125f;
+            cfg.enable_outer_grid  = false;
+            cfg.enable_rf_solver   = false;
+            CHECK_TRUE(eng.initialize(cfg), "Test 12B init failed");
+
+            if (with_floor) {
+                const auto floor_bricks = BuildFlatFloorBricks(cfg.brick_voxel_size_m, 0.0f, 2.0f, ItuMaterialId::Concrete);
+                CHECK_TRUE(eng.uploadSdfBricks(floor_bricks.data(), static_cast<uint32_t>(floor_bricks.size())),
+                           "Test 12B floor upload failed");
+            }
+
+            RotorWakeProbe64 probe_out{};
+            for (int s = 0; s < 400; ++s) {
+                const RotorActuatorSplat64 splat = MakeQuadHoverSplat(hover_pos, 10.0f, static_cast<uint64_t>(s));
+                CHECK_TRUE(eng.stepInner4kHz(hover_pos, cfg.initial_pilot_pos, Vec3f{}, &splat,
+                                             probe_pts, &probe_out, nullptr, nullptr, 0u, (s == 399)),
+                           "Test 12B step failed");
+            }
+            CHECK_TRUE(eng.computeDiagnostics(0.075f, out_diag), "Test 12B diag failed");
+
+            float sum_ur = 0.0f, sum_uz = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const float ang = kTwoPiF * static_cast<float>(i) / 32.0f;
+                const Vec3f v = probe_out.wake_vel_world_mps[i];
+                sum_ur += v.x * std::cos(ang) + v.y * std::sin(ang);
+                sum_uz += probe_out.wake_vel_world_mps[32 + i].z;
+            }
+            out_ur_walljet = sum_ur / 32.0f;
+            out_uz_recirc  = sum_uz / 32.0f;
+        };
+
+        float ur_free = 0.0f, uz_free = 0.0f;
+        float ur_gnd  = 0.0f, uz_gnd  = 0.0f;
+        GpuStepDiagnostics diag_free{}, diag_gnd{};
+        run_ground_case(false, ur_free, uz_free, diag_free);
+        run_ground_case(true,  ur_gnd,  uz_gnd,  diag_gnd);
+
+        std::printf("  [12B Ground Recirc] Free: ur_jet=%.3f m/s, uz_ring=%.3f m/s | "
+                    "Ground: ur_jet=%.3f m/s, uz_ring=%.3f m/s, nan=%u, Ma=%.4f\n",
+                    ur_free, uz_free, ur_gnd, uz_gnd, diag_gnd.nan_count, diag_gnd.max_lattice_mach);
+
+        CHECK_TRUE(diag_gnd.nan_count == 0u && diag_gnd.max_lattice_mach <= 0.40f,
+                   "Test 12B ground stability violated");
+        CHECK_TRUE(ur_gnd > ur_free + 1.0f && ur_gnd > 1.5f,
+                   "Expected strong radial ground wall-jet outflow (gnd=%.3f vs free=%.3f m/s)", ur_gnd, ur_free);
+        CHECK_TRUE(uz_gnd > uz_free + 0.02f,
+                   "Expected ground-effect outer recirculation upwash (gnd=%.3f vs free=%.3f m/s)", uz_gnd, uz_free);
+    }
+}
+
+// =============================================================================
+// Test 13: 5.8 GHz Antenna Elevation Pattern & Sub-Brick RF Spatial Smoothness
+// =============================================================================
+void TestRfAntennaPatternAndSpatialSmoothness() {
+    std::printf("\n=== [Test 13] 5.8 GHz Antenna Elevation Pattern & Sub-Brick RF Smoothness ===\n");
+
+    // 13A: Analytical dipole/cloverleaf elevation pattern & live GPU -10 dB overhead/underneath toroidal null
+    {
+        const double g_horiz = EvalCloverleafElevationGainPow(Vec3f{1.0f, 0.0f, 0.0f}, Vec3f{0.0f, 0.0f, 1.0f});
+        const double g_45deg = EvalCloverleafElevationGainPow(Vec3f{1.0f, 0.0f, 1.0f}, Vec3f{0.0f, 0.0f, 1.0f});
+        const double g_over  = EvalCloverleafElevationGainPow(Vec3f{0.0f, 0.0f, 1.0f}, Vec3f{0.0f, 0.0f, 1.0f});
+        const double g_under = EvalCloverleafElevationGainPow(Vec3f{0.0f, 0.0f, -1.0f}, Vec3f{0.0f, 0.0f, 1.0f});
+
+        CHECK_NEAR(10.0 * std::log10(g_horiz),  0.0, 1e-6, "Cloverleaf horizon gain [dB]");
+        CHECK_NEAR(10.0 * std::log10(g_over),  -5.0, 1e-4, "Cloverleaf overhead null per-ant [dB]");
+        CHECK_NEAR(10.0 * std::log10(g_under), -5.0, 1e-4, "Cloverleaf underneath null per-ant [dB]");
+        CHECK_TRUE(g_horiz > g_45deg && g_45deg > g_over, "Elevation pattern must decrease monotonically toward pole");
+
+        GpuCfdEngine eng;
+        GpuCfdConfig cfg{};
+        cfg.outer_tier         = OuterGridTier::Balanced128;
+        cfg.brick_voxel_size_m = 0.25f;
+        cfg.tx_power_dbm       = 24.0f;
+        cfg.tx_axial_ratio_db  = 1.5f;
+        cfg.rx_axial_ratio_db  = 1.5f;
+        cfg.enable_outer_grid  = false;
+        cfg.enable_rf_solver   = true;
+        CHECK_TRUE(eng.initialize(cfg), "Test 13A init failed");
+
+        const Vec3f pilot{0.0f, 0.0f, 2.0f};
+        RfChannelState rf_horiz{}, rf_over{}, rf_under{}, rf_over_banked{};
+        eng.setAntennaDirections(Vec3f{0.0f, 0.0f, 1.0f}, Vec3f{0.0f, 0.0f, 1.0f});
+        CHECK_TRUE(eng.solveRf58GHz(Vec3f{20.0f, 0.0f,  2.0f}, pilot, rf_horiz, false), "13A horiz solve failed");
+        CHECK_TRUE(eng.solveRf58GHz(Vec3f{ 0.0f, 0.0f, 22.0f}, pilot, rf_over,  false), "13A over solve failed");
+        CHECK_TRUE(eng.solveRf58GHz(Vec3f{ 0.0f, 0.0f,-18.0f}, pilot, rf_under, false), "13A under solve failed");
+
+        // Bank drone 90 deg while directly overhead -> TX antenna becomes horizontal, recovering ~+5.0 dB
+        eng.setAntennaDirections(Vec3f{1.0f, 0.0f, 0.0f}, Vec3f{0.0f, 0.0f, 1.0f});
+        CHECK_TRUE(eng.solveRf58GHz(Vec3f{0.0f, 0.0f, 22.0f}, pilot, rf_over_banked, false), "13A banked solve failed");
+
+        const float null_over_db  = rf_over.rssi_dbm  - rf_horiz.rssi_dbm;
+        const float null_under_db = rf_under.rssi_dbm - rf_horiz.rssi_dbm;
+        const float banked_rec_db = rf_over_banked.rssi_dbm - rf_over.rssi_dbm;
+        std::printf("  [13A Toroidal Null @ 20m] horiz=%.2f dBm | overhead=%.2f dBm (%.2f dB) | "
+                    "underneath=%.2f dBm (%.2f dB) | overhead_banked=%.2f dBm (+%.2f dB recovery)\n",
+                    rf_horiz.rssi_dbm, rf_over.rssi_dbm, null_over_db,
+                    rf_under.rssi_dbm, null_under_db, rf_over_banked.rssi_dbm, banked_rec_db);
+
+        CHECK_NEAR(rf_over.fspl_db, rf_horiz.fspl_db, 0.01, "Equal 20m range FSPL");
+        CHECK_NEAR(null_over_db,  -10.0, 0.25, "Combined TX+RX overhead toroidal null [dB]");
+        CHECK_NEAR(null_under_db, -10.0, 0.25, "Combined TX+RX underneath toroidal null [dB]");
+        CHECK_NEAR(banked_rec_db,  +5.0, 0.25, "90-deg banked TX recovery directly overhead [dB]");
+    }
+
+    // 13B: Continuous vertical sweep across Wood/Plasterboard wall top edge (z = 4.0 m) — zero +6 dB grazing pop!
+    {
+        GpuCfdEngine eng;
+        GpuCfdConfig cfg{};
+        cfg.outer_tier         = OuterGridTier::Balanced128;
+        cfg.brick_voxel_size_m = 0.25f;
+        cfg.tx_power_dbm       = 24.0f;
+        cfg.tx_axial_ratio_db  = 2.0f;
+        cfg.rx_axial_ratio_db  = 2.0f;
+        cfg.enable_outer_grid  = false;
+        cfg.enable_rf_solver   = true;
+        CHECK_TRUE(eng.initialize(cfg), "Test 13B init failed");
+
+        // 0.50 m thick Wood/Foliage slab at x in [9.75, 10.25], z in [0.0, 4.0]
+        const auto wood_wall = BuildBoxSdfBricks(
+            cfg.brick_voxel_size_m, Vec3f{9.75f, -4.0f, 0.0f}, Vec3f{10.25f, 4.0f, 4.0f}, ItuMaterialId::WoodFoliage);
+        CHECK_TRUE(eng.uploadSdfBricks(wood_wall.data(), static_cast<uint32_t>(wood_wall.size())),
+                   "Test 13B wood wall upload failed");
+
+        const Vec3f pilot{0.0f, 0.0f, 4.0f}; // Aligned with wall top z = 4.0 m so grazing happens cleanly at drone z = 4.0 m
+        constexpr int kSamples = 101;
+        float max_d_rssi = 0.0f;
+        float max_d_sinr = 0.0f;
+        float max_d_pen  = 0.0f;
+        float rssi_prev = 0.0f, sinr_prev = 0.0f, pen_prev = 0.0f;
+        float rssi_low = 0.0f, rssi_high = 0.0f, pen_low = 0.0f, pen_high = 0.0f;
+
+        for (int i = 0; i < kSamples; ++i) {
+            const float z = 2.5f + 3.0f * (static_cast<float>(i) / static_cast<float>(kSamples - 1)); // 3 cm steps
+            RfChannelState rf{};
+            CHECK_TRUE(eng.solveRf58GHz(Vec3f{20.0f, 0.0f, z}, pilot, rf, false), "13B sweep failed at i=%d", i);
+            CHECK_TRUE(std::isfinite(rf.rssi_dbm) && std::isfinite(rf.sinr_db) &&
+                       std::isfinite(rf.penetration_loss_db) && std::isfinite(rf.knife_edge_loss_db),
+                       "13B non-finite RF output at i=%d", i);
+            if (i == 0) { rssi_low = rf.rssi_dbm; pen_low = rf.penetration_loss_db; }
+            if (i == kSamples - 1) { rssi_high = rf.rssi_dbm; pen_high = rf.penetration_loss_db; }
+            if (i > 0) {
+                max_d_rssi = std::max(max_d_rssi, std::fabs(rf.rssi_dbm - rssi_prev));
+                max_d_sinr = std::max(max_d_sinr, std::fabs(rf.sinr_db  - sinr_prev));
+                max_d_pen  = std::max(max_d_pen,  std::fabs(rf.penetration_loss_db - pen_prev));
+            }
+            rssi_prev = rf.rssi_dbm;
+            sinr_prev = rf.sinr_db;
+            pen_prev  = rf.penetration_loss_db;
+        }
+
+        std::printf("  [13B Grazing Edge Sweep 101x3cm] RSSI %.2f->%.2f dBm (max_step=%.2f dB), "
+                    "max_dSINR=%.2f dB, pen %.2f->%.2f dB (max_dPen=%.2f dB)\n",
+                    rssi_low, rssi_high, max_d_rssi, max_d_sinr, pen_low, pen_high, max_d_pen);
+        CHECK_TRUE(pen_low > 10.0f && pen_high < 0.05f,
+                   "Expected Wood wall penetration to transition from >10 dB to 0 dB (%.2f -> %.2f)", pen_low, pen_high);
+        CHECK_TRUE(rssi_high > rssi_low + 4.0f, "Expected clear LOS RSSI > blocked RSSI + 4 dB");
+        CHECK_TRUE(max_d_rssi < 2.0f && max_d_sinr < 2.0f,
+                   "Detected grazing edge pop or voxel-face flicker! max_dRSSI=%.2f dB, max_dSINR=%.2f dB",
+                   max_d_rssi, max_d_sinr);
+    }
+
+    // 13C: Metal corridor multipath sweep across |chord_dir.z| = 0.9 overhead transition (zero basis snap!)
+    {
+        GpuCfdEngine eng;
+        GpuCfdConfig cfg{};
+        cfg.outer_tier         = OuterGridTier::Balanced128;
+        cfg.brick_voxel_size_m = 0.25f;
+        cfg.tx_power_dbm       = 24.0f;
+        cfg.tx_axial_ratio_db  = 2.0f;
+        cfg.rx_axial_ratio_db  = 2.0f;
+        cfg.enable_outer_grid  = false;
+        cfg.enable_rf_solver   = true;
+        CHECK_TRUE(eng.initialize(cfg), "Test 13C init failed");
+
+        auto canyon = BuildBoxSdfBricks(
+            cfg.brick_voxel_size_m, Vec3f{-4.0f, 3.5f, -1.0f}, Vec3f{22.0f, 4.5f, 16.0f}, ItuMaterialId::Metal);
+        auto south = BuildBoxSdfBricks(
+            cfg.brick_voxel_size_m, Vec3f{-4.0f, -4.5f, -1.0f}, Vec3f{22.0f, -3.5f, 16.0f}, ItuMaterialId::Metal);
+        canyon.insert(canyon.end(), south.begin(), south.end());
+        CHECK_TRUE(eng.uploadSdfBricks(canyon.data(), static_cast<uint32_t>(canyon.size())),
+                   "Test 13C metal canyon upload failed");
+
+        const Vec3f pilot{0.0f, 0.0f, 2.0f};
+        // Sweep 1: horizontal sweep inside metal canyon (x = 18.0 -> 20.0 m, 5 cm steps, crossing 8 voxel faces!)
+        constexpr int kHorizSteps = 41;
+        float max_d_delay_h = 0.0f, max_d_tau_h = 0.0f, max_d_gain_h = 0.0f;
+        float min_delay_h = 1e9f, max_delay_h = 0.0f, max_gain_h = 0.0f;
+        float prev_d = 0.0f, prev_t = 0.0f, prev_g = 0.0f;
+        for (int i = 0; i < kHorizSteps; ++i) {
+            const float x = 18.0f + 2.0f * (static_cast<float>(i) / static_cast<float>(kHorizSteps - 1));
+            RfChannelState rf{};
+            CHECK_TRUE(eng.solveRf58GHz(Vec3f{x, 0.0f, 2.0f}, pilot, rf, false), "13C horiz sweep failed at i=%d", i);
+            CHECK_TRUE(std::isfinite(rf.ghost_delay_us) && std::isfinite(rf.delay_spread_ns) &&
+                       std::isfinite(rf.ghost_gain) && std::isfinite(rf.sinr_db),
+                       "13C horiz non-finite RF multipath at i=%d", i);
+            min_delay_h = std::min(min_delay_h, rf.ghost_delay_us);
+            max_delay_h = std::max(max_delay_h, rf.ghost_delay_us);
+            max_gain_h  = std::max(max_gain_h,  rf.ghost_gain);
+            if (i > 0) {
+                max_d_delay_h = std::max(max_d_delay_h, std::fabs(rf.ghost_delay_us - prev_d));
+                max_d_tau_h   = std::max(max_d_tau_h,   std::fabs(rf.delay_spread_ns - prev_t));
+                max_d_gain_h  = std::max(max_d_gain_h,  std::fabs(rf.ghost_gain - prev_g));
+            }
+            prev_d = rf.ghost_delay_us;
+            prev_t = rf.delay_spread_ns;
+            prev_g = rf.ghost_gain;
+        }
+        std::printf("  [13C Metal Corridor Horiz Sweep] ghost_delay=[%.4f, %.4f] us (max_step=%.4f), "
+                    "max_gain=%.4f (max_dGain=%.4f), max_dTau=%.2f ns\n",
+                    min_delay_h, max_delay_h, max_d_delay_h, max_gain_h, max_d_gain_h, max_d_tau_h);
+        CHECK_TRUE(max_gain_h > 0.05f && max_delay_h > 0.005f,
+                   "Expected strong active multipath echoes inside metal corridor (gain=%.4f, delay=%.4f us)",
+                   max_gain_h, max_delay_h);
+        CHECK_TRUE(max_d_delay_h < 0.010f && max_d_gain_h < 0.05f && max_d_tau_h < 1.5f,
+                   "Detected multipath voxel-face flicker (d_delay=%.4f us, d_gain=%.4f, d_tau=%.2f ns)",
+                   max_d_delay_h, max_d_gain_h, max_d_tau_h);
+
+        // Sweep 2: overhead sweep crossing |chord_dir.z| = 0.90 (x = 6.0 -> 2.0 m at z = 12.0 m)
+        constexpr int kSteps = 41;
+        float max_d_ghost_delay = 0.0f;
+        float max_d_tau         = 0.0f;
+        float max_gain_over     = 0.0f;
+        float prev_delay = 0.0f, prev_tau = 0.0f;
+        for (int i = 0; i < kSteps; ++i) {
+            const float x = 6.0f - 4.0f * (static_cast<float>(i) / static_cast<float>(kSteps - 1));
+            RfChannelState rf{};
+            CHECK_TRUE(eng.solveRf58GHz(Vec3f{x, 0.0f, 12.0f}, pilot, rf, false), "13C over sweep failed at i=%d", i);
+            CHECK_TRUE(std::isfinite(rf.ghost_delay_us) && std::isfinite(rf.delay_spread_ns) &&
+                       std::isfinite(rf.ghost_gain) && std::isfinite(rf.sinr_db),
+                       "13C over non-finite RF multipath at i=%d", i);
+            max_gain_over = std::max(max_gain_over, rf.ghost_gain);
+            if (i > 0) {
+                max_d_ghost_delay = std::max(max_d_ghost_delay, std::fabs(rf.ghost_delay_us - prev_delay));
+                max_d_tau         = std::max(max_d_tau, std::fabs(rf.delay_spread_ns - prev_tau));
+            }
+            prev_delay = rf.ghost_delay_us;
+            prev_tau   = rf.delay_spread_ns;
+        }
+        std::printf("  [13C Overhead Elevation Crossing] max_gain=%.4f, max_d_ghost_delay=%.4f us, max_d_tau=%.2f ns\n",
+                    max_gain_over, max_d_ghost_delay, max_d_tau);
+        CHECK_TRUE(max_d_ghost_delay < 0.025f && max_d_tau < 5.0f,
+                   "Detected multipath delay jump across overhead elevation crossing (d_delay=%.4f us, d_tau=%.2f ns)",
+                   max_d_ghost_delay, max_d_tau);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -894,9 +1459,13 @@ int main() {
     TestItuP2040AndKnifeEdgeMath();
     TestLiveGpuRfMultipathAndLinkMap();
     TestSlidingTorusParityAndBrickSyncRegressions();
+    Test3DReverseThrustWakeStability();
+    TestTrilinearWakeProbeSmoothness();
+    TestCoandaWallAndGroundRecirculation();
+    TestRfAntennaPatternAndSpatialSmoothness();
 
     if (g_failures == 0) {
-        std::printf("\n[ALL PASSED] 9/9 Blackwell GPU CFD & 5.8 GHz RF test suites passed with 0 failures!\n");
+        std::printf("\n[ALL PASSED] 13/13 Blackwell GPU CFD & 5.8 GHz RF test suites passed with 0 failures!\n");
         return EXIT_SUCCESS;
     }
     std::fprintf(stderr, "\n[FAILED] %d assertion failure(s)!\n", g_failures);

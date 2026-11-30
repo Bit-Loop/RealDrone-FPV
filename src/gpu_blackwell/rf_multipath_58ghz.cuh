@@ -25,9 +25,10 @@ inline constexpr double kRfSpeedOfLightMps   = 299792458.0;
 inline constexpr double kRfVacuumPermittivity = 8.8541878128e-12; // F/m
 inline constexpr double kRfDefaultFreqGHz    = 5.800;
 inline constexpr double kRfDefaultFreqHz     = 5.800e9;
-inline constexpr double kRfDefaultLambdaM    = kRfSpeedOfLightMps / kRfDefaultFreqHz; // 0.0516883548 m
-inline constexpr double kRfNpToDb            = 8.685889638065036553; // 20 / ln(10)
-inline constexpr double kRfPi                = 3.14159265358979323846;
+inline constexpr double kRfDefaultLambdaM       = kRfSpeedOfLightMps / kRfDefaultFreqHz; // 0.0516883548 m
+inline constexpr double kRfNpToDb               = 8.685889638065036553; // 20 / ln(10)
+inline constexpr double kRfPi                   = 3.14159265358979323846;
+inline constexpr double kRfCloverleafNullDbAnt  = -5.0; // -5.0 dB per antenna => -10.0 dB combined overhead/underneath null
 
 // =============================================================================
 // Compact Host+Device Complex Number (double for exact Fresnel/PEC stability)
@@ -248,6 +249,56 @@ __host__ __device__ inline ComplexD EvalCircularJones2Bounce(
     const ComplexD gs_eff = gs2 * gs1 + go2 * go1;
     const ComplexD go_eff = gs2 * go1 + go2 * gs1;
     return EvalCircularJones1Bounce(tx, rx, gs_eff, go_eff, same_sense);
+}
+
+// =============================================================================
+// Cloverleaf / Lollipop / Half-Wave Dipole Toroidal Antenna Elevation Pattern
+// Produces 0.0 dB peak gain in the equatorial plane (ray perpendicular to axis)
+// and a smooth ~-5.0 dB toroidal polar null per antenna along +/- ant_axis
+// (~-10.0 dB combined TX+RX null when drone is directly overhead or underneath).
+// =============================================================================
+__host__ __device__ inline double EvalCloverleafElevationGainPow(
+    Vec3f ray_dir, Vec3f ant_axis) noexcept
+{
+    const double r_sq = static_cast<double>(ray_dir.x) * static_cast<double>(ray_dir.x)
+                      + static_cast<double>(ray_dir.y) * static_cast<double>(ray_dir.y)
+                      + static_cast<double>(ray_dir.z) * static_cast<double>(ray_dir.z);
+    if (!(r_sq > 1.0e-12)) return 1.0;
+    const double inv_r = 1.0 / sqrt(r_sq);
+
+    double ax = static_cast<double>(ant_axis.x);
+    double ay = static_cast<double>(ant_axis.y);
+    double az = static_cast<double>(ant_axis.z);
+    const double a_sq = ax * ax + ay * ay + az * az;
+    if (!(a_sq > 1.0e-12)) {
+        ax = 0.0; ay = 0.0; az = 1.0; // Default vertical mast (+Z)
+    } else {
+        const double inv_a = 1.0 / sqrt(a_sq);
+        ax *= inv_a; ay *= inv_a; az *= inv_a;
+    }
+
+    const double cos_theta = fmin(1.0, fabs(
+        (static_cast<double>(ray_dir.x) * inv_r) * ax +
+        (static_cast<double>(ray_dir.y) * inv_r) * ay +
+        (static_cast<double>(ray_dir.z) * inv_r) * az));
+    const double sin2_theta = fmax(0.0, 1.0 - cos_theta * cos_theta);
+
+    // Exact half-wave dipole normalized E-field squared: [cos((pi/2)*cos(theta)) / sin(theta)]^2
+    double e_dip_sq = 0.0;
+    if (sin2_theta > 1.0e-8) {
+        const double e_dip = cos(0.5 * kRfPi * cos_theta) / sqrt(sin2_theta);
+        e_dip_sq = fmin(1.0, e_dip * e_dip);
+    }
+
+    // Physical cloverleaf/lollipop cross-coupled axial floor: 10^(-5.0 / 10) = 0.316227766
+    const double g_min = pow(10.0, kRfCloverleafNullDbAnt / 10.0);
+    return g_min + (1.0 - g_min) * e_dip_sq;
+}
+
+__host__ __device__ inline double EvalCloverleafElevationGainAmp(
+    Vec3f ray_dir, Vec3f ant_axis) noexcept
+{
+    return sqrt(EvalCloverleafElevationGainPow(ray_dir, ant_axis));
 }
 
 // =============================================================================
