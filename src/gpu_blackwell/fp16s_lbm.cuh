@@ -865,8 +865,8 @@ struct LbmGreenEngine;
 
 cudaError_t LaunchBuildBrickHashTable(LbmGreenEngine& eng, uint32_t bank, uint32_t brick_count, cudaStream_t stream);
 cudaError_t LaunchInitLbmGrids(LbmGreenEngine& eng, const SimControlBlock& h_ctrl, cudaStream_t stream);
-cudaError_t LaunchUpdateSolidFlags(LbmGreenEngine& eng, bool update_outer, cudaStream_t stream);
-cudaError_t LaunchReinitSlidingSlabs(LbmGreenEngine& eng, bool reinit_outer, cudaStream_t stream);
+cudaError_t LaunchUpdateSolidFlags(LbmGreenEngine& eng, bool update_inner, bool update_outer, cudaStream_t stream);
+cudaError_t LaunchReinitSlidingSlabs(LbmGreenEngine& eng, bool reinit_inner, bool reinit_outer, cudaStream_t stream);
 cudaError_t LaunchSplatActuatorForces(LbmGreenEngine& eng, cudaStream_t stream);
 cudaError_t LaunchStepInnerLbm(LbmGreenEngine& eng, bool couple_from_outer, cudaStream_t stream);
 cudaError_t LaunchStepOuterLbm(LbmGreenEngine& eng, cudaStream_t stream);

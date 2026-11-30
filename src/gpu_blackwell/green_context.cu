@@ -1272,15 +1272,19 @@ cudaError_t LaunchInitLbmGrids(LbmGreenEngine& eng, const SimControlBlock& h_ctr
     return cudaGetLastError();
 }
 
-cudaError_t LaunchUpdateSolidFlags(LbmGreenEngine& eng, bool update_outer, cudaStream_t stream) {
-    const dim3 inner_grid(kInnerGridDim, kInnerGridDim, 1u);
-    UpdateInnerSolidFlagsKernel<<<inner_grid, kInnerGridDim, 0, stream>>>(
-        eng.d_ctrl,
-        eng.d_brick_window[0], eng.d_brick_window[1],
-        eng.d_brick_hash[0],   eng.d_brick_hash[1],
-        eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags, true);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess || !update_outer) return err;
+cudaError_t LaunchUpdateSolidFlags(LbmGreenEngine& eng, bool update_inner, bool update_outer, cudaStream_t stream) {
+    cudaError_t err = cudaSuccess;
+    if (update_inner) {
+        const dim3 inner_grid(kInnerGridDim, kInnerGridDim, 1u);
+        UpdateInnerSolidFlagsKernel<<<inner_grid, kInnerGridDim, 0, stream>>>(
+            eng.d_ctrl,
+            eng.d_brick_window[0], eng.d_brick_window[1],
+            eng.d_brick_hash[0],   eng.d_brick_hash[1],
+            eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags, true);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+    }
+    if (!update_outer) return err;
 
     if (eng.tier == OuterGridTier::HighDomain256) {
         const dim3 outer_grid(kOuterHighDomainDim / 128u, kOuterHighDomainDim, kOuterHighDomainDim);
@@ -1300,16 +1304,20 @@ cudaError_t LaunchUpdateSolidFlags(LbmGreenEngine& eng, bool update_outer, cudaS
     return cudaGetLastError();
 }
 
-cudaError_t LaunchReinitSlidingSlabs(LbmGreenEngine& eng, bool reinit_outer, cudaStream_t stream) {
-    const dim3 inner_grid(kInnerGridDim, kInnerGridDim, 1u);
-    ReinitInnerSlidingSlabKernel<<<inner_grid, kInnerGridDim, 0, stream>>>(
-        eng.d_ctrl,
-        eng.d_brick_window[0], eng.d_brick_window[1],
-        eng.d_brick_hash[0],   eng.d_brick_hash[1],
-        eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
-        eng.d_inner_force_x, eng.d_inner_force_y, eng.d_inner_force_z);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess || !reinit_outer) return err;
+cudaError_t LaunchReinitSlidingSlabs(LbmGreenEngine& eng, bool reinit_inner, bool reinit_outer, cudaStream_t stream) {
+    cudaError_t err = cudaSuccess;
+    if (reinit_inner) {
+        const dim3 inner_grid(kInnerGridDim, kInnerGridDim, 1u);
+        ReinitInnerSlidingSlabKernel<<<inner_grid, kInnerGridDim, 0, stream>>>(
+            eng.d_ctrl,
+            eng.d_brick_window[0], eng.d_brick_window[1],
+            eng.d_brick_hash[0],   eng.d_brick_hash[1],
+            eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
+            eng.d_inner_force_x, eng.d_inner_force_y, eng.d_inner_force_z);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+    }
+    if (!reinit_outer) return err;
 
     if (eng.tier == OuterGridTier::HighDomain256) {
         const dim3 outer_grid(kOuterHighDomainDim / 128u, kOuterHighDomainDim, kOuterHighDomainDim);
@@ -1419,12 +1427,14 @@ cudaError_t InitBlackwellLbmGreenEngine(
     SdfMaterialBrick*     h_pinned_staging_bricks,
     SimControlBlock*      h_pinned_ctrl,
     RotorActuatorSplat64* h_pinned_splat,
-    RotorWakeProbe64*     h_pinned_probe)
+    RotorWakeProbe64*     h_pinned_probe,
+    bool                  enable_outer_coupling)
 {
     eng = LbmGreenEngine{};
-    eng.device_id       = dev;
-    eng.tier            = tier;
-    eng.outer_dim       = (tier == OuterGridTier::HighDomain256) ? kOuterHighDomainDim : kOuterBalancedDim;
+    eng.device_id             = dev;
+    eng.tier                  = tier;
+    eng.enable_outer_coupling = enable_outer_coupling;
+    eng.outer_dim             = (tier == OuterGridTier::HighDomain256) ? kOuterHighDomainDim : kOuterBalancedDim;
     eng.h_pinned_ctrl   = h_pinned_ctrl;
     eng.h_pinned_bricks = h_pinned_staging_bricks;
     eng.h_pinned_splat  = h_pinned_splat;
@@ -1639,7 +1649,7 @@ cudaError_t InitBlackwellLbmGreenEngine(
 
         ApplyInnerHaloFilippovaHanelKernel<<<kHaloBlocks, 128u, 0, eng.sim_stream>>>(
             eng.d_ctrl, eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
-            eng.d_outer_ddf, eng.d_outer_solid_bits, true);
+            eng.d_outer_ddf, eng.d_outer_solid_bits, eng.enable_outer_coupling);
         StepInnerLbmEsotericPullKernel<<<inner_grid_128, 128u, 0, eng.sim_stream>>>(
             eng.d_ctrl,
             eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
@@ -1707,7 +1717,7 @@ cudaError_t InitBlackwellLbmGreenEngine(
         }
         ApplyInnerHaloFilippovaHanelKernel<<<kHaloBlocks, 128u, 0, eng.sim_stream>>>(
             eng.d_ctrl, eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,
-            eng.d_outer_ddf, eng.d_outer_solid_bits, true);
+            eng.d_outer_ddf, eng.d_outer_solid_bits, eng.enable_outer_coupling);
         StepInnerLbmEsotericPullKernel<<<inner_grid_128, 128u, 0, eng.sim_stream>>>(
             eng.d_ctrl,
             eng.d_inner_ddf, eng.d_inner_macro, eng.d_inner_flags,

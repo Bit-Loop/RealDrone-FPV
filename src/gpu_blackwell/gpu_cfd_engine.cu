@@ -54,10 +54,11 @@ struct GpuCfdEngine::Impl {
     cudaEvent_t           ev_prof_stop    = nullptr;
     bool                  step_in_flight  = false;
 
-    uint32_t              active_bank     = 0u;
+    uint32_t              active_bank            = 0u;
     uint32_t              bank_brick_cnt[2]{0u, 0u};
-    uint32_t              inner_parity    = 0u;
-    uint32_t              outer_parity    = 0u;
+    bool                  outer_solid_bits_dirty = false;
+    uint32_t              inner_parity           = 0u;
+    uint32_t              outer_parity           = 0u;
     uint64_t              step_count      = 0ULL;
     float                 last_inner_us   = 0.0f;
     float                 last_outer_us   = 0.0f;
@@ -192,7 +193,8 @@ bool GpuCfdEngine::initialize(const GpuCfdConfig& cfg) {
     if (!impl_->setCudaError("InitBlackwellLbmGreenEngine",
                              InitBlackwellLbmGreenEngine(impl_->eng, cfg.device_id, cfg.outer_tier,
                                                          impl_->h_bricks, impl_->h_ctrl,
-                                                         impl_->h_splat, impl_->h_probe))) {
+                                                         impl_->h_splat, impl_->h_probe,
+                                                         cfg.enable_outer_grid))) {
         impl_->cleanup();
         return false;
     }
@@ -205,13 +207,14 @@ bool GpuCfdEngine::initialize(const GpuCfdConfig& cfg) {
         return false;
     }
 
-    impl_->initialized = true;
-    impl_->active_bank = 0u;
-    impl_->bank_brick_cnt[0] = 0u;
-    impl_->bank_brick_cnt[1] = 0u;
-    impl_->inner_parity = 0u;
-    impl_->outer_parity = 0u;
-    impl_->step_count   = 0ULL;
+    impl_->initialized            = true;
+    impl_->active_bank            = 0u;
+    impl_->bank_brick_cnt[0]      = 0u;
+    impl_->bank_brick_cnt[1]      = 0u;
+    impl_->outer_solid_bits_dirty = false;
+    impl_->inner_parity           = 0u;
+    impl_->outer_parity           = 0u;
+    impl_->step_count             = 0ULL;
 
     // Initialize inner & outer Esoteric-Pull grids to clean ambient equilibrium
     if (!impl_->setCudaError("LaunchInitLbmGrids", LaunchInitLbmGrids(impl_->eng, *impl_->h_ctrl, impl_->eng.sim_stream)) ||
@@ -284,9 +287,14 @@ bool GpuCfdEngine::uploadSdfBricks(const SdfMaterialBrick* bricks, uint32_t bric
     }
 
     impl_->active_bank = next_bank;
-    impl_->bank_brick_cnt[next_bank] = count;
-    impl_->h_ctrl->active_brick_bank  = next_bank;
-    impl_->h_ctrl->brick_upload_count = 0u; // Already uploaded & hashed directly
+    impl_->bank_brick_cnt[next_bank]      = count;
+    impl_->h_ctrl->active_brick_bank      = next_bank;
+    impl_->h_ctrl->brick_upload_count     = 0u; // Already uploaded & hashed directly
+    // Sync current Esoteric-Pull parities so newly uncovered air cells seed in exact parity!
+    impl_->h_ctrl->timestep_parity        = impl_->inner_parity;
+    impl_->h_ctrl->outer_timestep_parity  = impl_->outer_parity;
+    impl_->h_ctrl->inner_delta            = Vec3i{0, 0, 0};
+    impl_->h_ctrl->outer_delta            = Vec3i{0, 0, 0};
 
     if (!impl_->setCudaError("cudaMemcpyAsync(ctrl_bank)",
                              cudaMemcpyAsync(impl_->eng.d_ctrl, impl_->h_ctrl, sizeof(SimControlBlock),
@@ -295,9 +303,12 @@ bool GpuCfdEngine::uploadSdfBricks(const SdfMaterialBrick* bricks, uint32_t bric
     }
 
     if (!impl_->setCudaError("LaunchUpdateSolidFlags",
-                             LaunchUpdateSolidFlags(impl_->eng, impl_->cfg.enable_outer_grid, impl_->eng.sim_stream))) {
+                             LaunchUpdateSolidFlags(impl_->eng, /*update_inner=*/true,
+                                                    /*update_outer=*/impl_->cfg.enable_outer_grid,
+                                                    impl_->eng.sim_stream))) {
         return false;
     }
+    impl_->outer_solid_bits_dirty = !impl_->cfg.enable_outer_grid;
 
     if (sync_now) {
         return impl_->setCudaError("SyncAfterBrickUpload", SyncBlackwellLbmGreenEngine(impl_->eng));
@@ -372,6 +383,7 @@ bool GpuCfdEngine::stepInner4kHz(
         std::memcpy(impl_->h_bricks, dirty_bricks_opt, static_cast<size_t>(upload_cnt) * sizeof(SdfMaterialBrick));
         impl_->active_bank = target_bank;
         impl_->bank_brick_cnt[target_bank] = upload_cnt;
+        impl_->outer_solid_bits_dirty = true;
     }
 
     // 3. Populate pinned control block, actuator splat, and 64-station probe query positions
@@ -407,18 +419,28 @@ bool GpuCfdEngine::stepInner4kHz(
     impl_->inner_parity ^= 1u;
 
     // 5. Periodic outer canyon step (500 Hz Balanced128 / 125 Hz HighDomain256) + Fine->Coarse restriction
+    //    CRITICAL: Never touch inner grid kernels here because inner_parity already advanced above!
     if (step_outer) {
-        if (upload_cnt > 0u) {
-            if (!impl_->setCudaError("UpdateOuterFlags",
-                                     LaunchUpdateSolidFlags(impl_->eng, true, impl_->eng.sim_stream))) {
-                return false;
-            }
-        }
-        if (impl_->h_ctrl->outer_delta.x != 0 || impl_->h_ctrl->outer_delta.y != 0 || impl_->h_ctrl->outer_delta.z != 0) {
+        const bool outer_shifted = (impl_->h_ctrl->outer_delta.x != 0 ||
+                                    impl_->h_ctrl->outer_delta.y != 0 ||
+                                    impl_->h_ctrl->outer_delta.z != 0);
+        if (outer_shifted) {
+            // ReinitOuterSlidingSlab also refreshes d_outer_solid_bits in full
             if (!impl_->setCudaError("ReinitOuterSlidingSlab",
-                                     LaunchReinitSlidingSlabs(impl_->eng, true, impl_->eng.sim_stream))) {
+                                     LaunchReinitSlidingSlabs(impl_->eng, /*reinit_inner=*/false,
+                                                              /*reinit_outer=*/true,
+                                                              impl_->eng.sim_stream))) {
                 return false;
             }
+            impl_->outer_solid_bits_dirty = false;
+        } else if (impl_->outer_solid_bits_dirty) {
+            if (!impl_->setCudaError("UpdateOuterFlags",
+                                     LaunchUpdateSolidFlags(impl_->eng, /*update_inner=*/false,
+                                                            /*update_outer=*/true,
+                                                            impl_->eng.sim_stream))) {
+                return false;
+            }
+            impl_->outer_solid_bits_dirty = false;
         }
         if (!impl_->setCudaError("LaunchRestrictFineToCoarse",
                                  LaunchRestrictFineToCoarse(impl_->eng, impl_->eng.sim_stream))) {
@@ -590,8 +612,9 @@ bool GpuCfdEngine::resetFlowField(const Vec3f& drone_pos_world, const Vec3f& amb
     }
     impl_->waitPendingStep();
 
-    impl_->inner_parity = 0u;
-    impl_->outer_parity = 0u;
+    impl_->inner_parity           = 0u;
+    impl_->outer_parity           = 0u;
+    impl_->outer_solid_bits_dirty = false;
     impl_->h_ctrl->inner_origin          = ComputeQuantizedOrigin(drone_pos_world, impl_->h_ctrl->dx_inner_m, kInnerGridDim);
     impl_->h_ctrl->inner_delta           = Vec3i{0, 0, 0};
     impl_->h_ctrl->outer_origin          = ComputeQuantizedOrigin(drone_pos_world, impl_->h_ctrl->dx_outer_m, impl_->eng.outer_dim);

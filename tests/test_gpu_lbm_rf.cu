@@ -732,6 +732,155 @@ void TestLiveGpuRfMultipathAndLinkMap() {
     std::printf("  [OK] 512x512 RGBA16F shared link map readback verified (all sampled pixels finite & valid)\n");
 }
 
+// =============================================================================
+// Test 9: Regression Suite — Simultaneous Inner+Outer Sliding-Torus Parity,
+//         Non-Outer-Tick Dirty Brick Sync, Odd-Parity uploadSdfBricks & Outer-Off Wind
+// =============================================================================
+void TestSlidingTorusParityAndBrickSyncRegressions() {
+    std::printf("\n=== [Test 9] Simultaneous Inner+Outer Sliding-Torus Parity & Brick Sync Regressions ===\n");
+
+    // 9A: Uniform +20 m/s wind, 0 rotor splat, rapid dx = +0.06 m/step for 128 steps (simultaneous inner+outer shifts)
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool enable_outer = (mode == 1);
+        GpuCfdEngine eng;
+        GpuCfdConfig cfg{};
+        cfg.outer_tier        = OuterGridTier::Balanced128;
+        cfg.initial_drone_pos = Vec3f{0.0f, 0.0f, 5.0f};
+        cfg.ambient_wind_mps  = Vec3f{20.0f, 0.0f, 0.0f};
+        cfg.enable_outer_grid = enable_outer;
+        cfg.enable_rf_solver  = false;
+        CHECK_TRUE(eng.initialize(cfg), "9A init (outer=%d) failed: %s", mode, eng.lastError().c_str());
+
+        const Vec3i start_inner = eng.innerOrigin();
+        const Vec3i start_outer = eng.outerOrigin();
+        Vec3f pos = cfg.initial_drone_pos;
+        Vec3f probe_pos[kWakeProbeStations];
+        RotorWakeProbe64 probe_out{};
+
+        constexpr int kSteps = 128;
+        for (int s = 0; s < kSteps; ++s) {
+            pos.x += 0.06f; // Shifts inner every step & outer every outer tick!
+            MakeQuadProbePositions(pos, 0.0f, probe_pos);
+            CHECK_TRUE(eng.stepInner4kHz(pos, cfg.initial_pilot_pos, cfg.ambient_wind_mps,
+                                         nullptr, probe_pos, &probe_out, nullptr, nullptr, 0u, (s == kSteps - 1)),
+                       "9A step %d (outer=%d) failed: %s", s, mode, eng.lastError().c_str());
+        }
+
+        GpuStepDiagnostics diag{};
+        CHECK_TRUE(eng.computeDiagnostics(pos.z, diag), "9A diag failed");
+
+        float min_ux = 1e9f, max_ux = -1e9f;
+        for (int i = 0; i < kWakeProbeStations; ++i) {
+            min_ux = std::min(min_ux, probe_out.wake_vel_world_mps[i].x);
+            max_ux = std::max(max_ux, probe_out.wake_vel_world_mps[i].x);
+        }
+        const Vec3i d_inner = eng.innerOrigin() - start_inner;
+        const Vec3i d_outer = eng.outerOrigin() - start_outer;
+        std::printf("  [9A outer=%d] d_inner=(%d,%d,%d) d_outer=(%d,%d,%d) probe_ux=[%.3f, %.3f] m/s, drho=[%.6f, %.6f], nan=%u\n",
+                    mode, d_inner.x, d_inner.y, d_inner.z, d_outer.x, d_outer.y, d_outer.z,
+                    min_ux, max_ux, diag.min_delta_rho, diag.max_delta_rho, diag.nan_count);
+
+        CHECK_TRUE(diag.nan_count == 0u, "9A (outer=%d) NaN detected", mode);
+        CHECK_TRUE(d_inner.x >= 100, "9A (outer=%d) expected inner shift >= 100 cells, got %d", mode, d_inner.x);
+        if (enable_outer) {
+            CHECK_TRUE(d_outer.x >= 20, "9A (outer=1) expected outer shift >= 20 cells, got %d", d_outer.x);
+        }
+        CHECK_TRUE(min_ux > 19.90f && max_ux < 20.10f,
+                   "9A (outer=%d) uniform +20 m/s wind corrupted by parity/shift: [%.3f, %.3f]", mode, min_ux, max_ux);
+        CHECK_TRUE(std::fabs(diag.min_delta_rho) < 1e-3f && std::fabs(diag.max_delta_rho) < 1e-3f,
+                   "9A (outer=%d) spurious pressure shockwave drho=[%.6f, %.6f]", mode, diag.min_delta_rho, diag.max_delta_rho);
+    }
+
+    // 9B: Non-outer-tick dirty brick upload (step 3) + odd-parity vs even-parity uploadSdfBricks() invariance
+    {
+        auto run_clear_at_step = [&](int clear_step, float& out_mean_ux, float& out_max_drho, uint32_t& out_nan) {
+            GpuCfdEngine eng;
+            GpuCfdConfig cfg{};
+            cfg.outer_tier         = OuterGridTier::Balanced128;
+            cfg.initial_drone_pos  = Vec3f{0.0f, 0.0f, 2.0f};
+            cfg.ambient_wind_mps   = Vec3f{15.0f, 0.0f, 0.0f};
+            cfg.brick_voxel_size_m = 0.25f;
+            cfg.enable_outer_grid  = true;
+            cfg.enable_rf_solver   = false;
+            CHECK_TRUE(eng.initialize(cfg), "9B init failed");
+
+            const auto box_bricks = BuildBoxSdfBricks(
+                cfg.brick_voxel_size_m, Vec3f{-0.35f, -0.35f, 1.65f}, Vec3f{0.35f, 0.35f, 2.35f}, ItuMaterialId::Concrete);
+            Vec3f probe_pos[kWakeProbeStations];
+            MakeQuadProbePositions(cfg.initial_drone_pos, 0.0f, probe_pos);
+            RotorWakeProbe64 probe_out{};
+
+            // Stream dirty bricks on tick 3 (odd, non-outer tick since outer_substeps == 8!)
+            for (int s = 0; s < clear_step; ++s) {
+                const SdfMaterialBrick* dirty = (s == 3) ? box_bricks.data() : nullptr;
+                const uint32_t cnt = (s == 3) ? static_cast<uint32_t>(box_bricks.size()) : 0u;
+                CHECK_TRUE(eng.stepInner4kHz(cfg.initial_drone_pos, cfg.initial_pilot_pos, cfg.ambient_wind_mps,
+                                             nullptr, probe_pos, &probe_out, nullptr, dirty, cnt, (s == clear_step - 1)),
+                           "9B step %d failed", s);
+            }
+            // Clear obstacle via uploadSdfBricks(nullptr, 0) at even (12) or odd (13) parity
+            CHECK_TRUE(eng.uploadSdfBricks(nullptr, 0u, true), "9B clear uploadSdfBricks failed");
+
+            // Advance 200 steps (50 ms -> 0.75 m advection) so wake clears cleanly
+            for (int s = 0; s < 200; ++s) {
+                CHECK_TRUE(eng.stepInner4kHz(cfg.initial_drone_pos, cfg.initial_pilot_pos, cfg.ambient_wind_mps,
+                                             nullptr, probe_pos, &probe_out, nullptr, nullptr, 0u, (s == 199)),
+                           "9B post-clear step %d failed", s);
+            }
+            GpuStepDiagnostics diag{};
+            CHECK_TRUE(eng.computeDiagnostics(2.0f, diag), "9B diag failed");
+            CHECK_TRUE(diag.solid_cell_count == 0u, "9B expected 0 solids after brick clear");
+
+            float sum_ux = 0.0f;
+            for (int i = 0; i < kWakeProbeStations; ++i) sum_ux += probe_out.wake_vel_world_mps[i].x;
+            out_mean_ux  = sum_ux / static_cast<float>(kWakeProbeStations);
+            out_max_drho = std::max(std::fabs(diag.min_delta_rho), std::fabs(diag.max_delta_rho));
+            out_nan      = diag.nan_count;
+        };
+
+        float ux_even = 0.0f, drho_even = 0.0f; uint32_t nan_even = 0u;
+        float ux_odd  = 0.0f, drho_odd  = 0.0f; uint32_t nan_odd  = 0u;
+        run_clear_at_step(12, ux_even, drho_even, nan_even); // even inner_parity == 0
+        run_clear_at_step(13, ux_odd,  drho_odd,  nan_odd);  // odd  inner_parity == 1
+
+        std::printf("  [9B even/odd parity clear + non-outer brick] even: ux=%.3f drho=%.5f nan=%u | odd: ux=%.3f drho=%.5f nan=%u\n",
+                    ux_even, drho_even, nan_even, ux_odd, drho_odd, nan_odd);
+        CHECK_TRUE(nan_even == 0u && nan_odd == 0u, "9B NaNs detected");
+        CHECK_TRUE(ux_even > 11.5f && ux_odd > 11.5f && std::fabs(ux_even - ux_odd) < 0.3f,
+                   "9B even vs odd uploadSdfBricks parity mismatch (even=%.3f, odd=%.3f)", ux_even, ux_odd);
+        CHECK_TRUE(drho_odd < 0.005f, "9B odd-parity uncovered air left residual pressure spike %.5f", drho_odd);
+    }
+
+    // 9C: enable_outer_grid = false mid-flight wind step propagates cleanly into inner halo (not frozen by outer grid!)
+    {
+        GpuCfdEngine eng;
+        GpuCfdConfig cfg{};
+        cfg.outer_tier        = OuterGridTier::Balanced128;
+        cfg.initial_drone_pos = Vec3f{0.0f, 0.0f, 3.0f};
+        cfg.ambient_wind_mps  = Vec3f{0.0f, 0.0f, 0.0f};
+        cfg.enable_outer_grid = false;
+        cfg.enable_rf_solver  = false;
+        CHECK_TRUE(eng.initialize(cfg), "9C init failed");
+
+        Vec3f probe_pos[kWakeProbeStations];
+        for (int i = 0; i < kWakeProbeStations; ++i) {
+            probe_pos[i] = Vec3f{-1.50f, 0.0f, 3.0f};
+        }
+        RotorWakeProbe64 probe_out{};
+        const Vec3f new_wind{12.0f, 0.0f, 0.0f};
+        // 250 steps (62.5 ms -> acoustic wave travels 7.2 m > 3.2 m box)
+        for (int s = 0; s < 250; ++s) {
+            CHECK_TRUE(eng.stepInner4kHz(cfg.initial_drone_pos, cfg.initial_pilot_pos, new_wind,
+                                         nullptr, probe_pos, &probe_out, nullptr, nullptr, 0u, (s == 249)),
+                       "9C step failed");
+        }
+        const float edge_ux = probe_out.wake_vel_world_mps[0].x;
+        std::printf("  [9C outer=0 mid-flight wind 0->12 m/s] inflow edge ux=%.3f m/s\n", edge_ux);
+        CHECK_TRUE(edge_ux > 9.0f && edge_ux <= 12.5f,
+                   "9C outer=0 halo failed to track updated ambient wind (got %.3f m/s)", edge_ux);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -744,9 +893,10 @@ int main() {
     TestLiveBenchmarksBalancedAndHighDomain();
     TestItuP2040AndKnifeEdgeMath();
     TestLiveGpuRfMultipathAndLinkMap();
+    TestSlidingTorusParityAndBrickSyncRegressions();
 
     if (g_failures == 0) {
-        std::printf("\n[ALL PASSED] 8/8 Blackwell GPU CFD & 5.8 GHz RF test suites passed with 0 failures!\n");
+        std::printf("\n[ALL PASSED] 9/9 Blackwell GPU CFD & 5.8 GHz RF test suites passed with 0 failures!\n");
         return EXIT_SUCCESS;
     }
     std::fprintf(stderr, "\n[FAILED] %d assertion failure(s)!\n", g_failures);

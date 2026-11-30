@@ -31,6 +31,7 @@ static_assert(sizeof(RfRayTap) == 32, "RfRayTap must be 32 bytes");
 struct LbmGreenEngine {
     int                    device_id             = 0;
     OuterGridTier          tier                  = OuterGridTier::Balanced128;
+    bool                   enable_outer_coupling = true;
 
     // CUDA 13.4 Green Context & high-priority stream
     cudaExecutionContext_t green_ctx             = nullptr;
@@ -109,7 +110,8 @@ cudaError_t InitBlackwellLbmGreenEngine(
     SdfMaterialBrick*     h_pinned_staging_bricks,
     SimControlBlock*      h_pinned_ctrl,
     RotorActuatorSplat64* h_pinned_splat = nullptr,
-    RotorWakeProbe64*     h_pinned_probe = nullptr);
+    RotorWakeProbe64*     h_pinned_probe = nullptr,
+    bool                  enable_outer_coupling = true);
 
 // Updates the CUDA Graph brick DMA node via cudaGraphExecMemcpyNodeSetParams and launches the graph.
 // When dirty_bricks == 0, redirects the DMA node to d_noop_brick_sink so active bricks are preserved.
