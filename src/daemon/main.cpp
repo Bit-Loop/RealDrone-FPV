@@ -238,14 +238,31 @@ struct alignas(64) AudioEmitMsg {
 };
 
 struct alignas(64) GpuDispatchMsg {
-    uint64_t                      step_64k;
-    fpv::Vec3f                    drone_pos_world;
-    fpv::Vec3f                    pilot_pos_world;
-    fpv::Vec3f                    ambient_wind_mps;
+    uint64_t                       step_64k;
+    fpv::Vec3f                     drone_pos_world;
+    fpv::Vec3f                     drone_ant_dir_world;
+    fpv::Vec3f                     pilot_pos_world;
+    fpv::Vec3f                     ambient_wind_mps;
     fpv::gpu::RotorActuatorSplat64 splat;
-    fpv::Vec3f                    probe_pos_world[fpv::kWakeProbeStations];
-    uint32_t                      reset_flow_epoch;
+    fpv::Vec3f                     probe_pos_world[fpv::kWakeProbeStations];
+    uint32_t                       reset_flow_epoch;
 };
+
+float PresetCalibratedHoverDuty(const fpv::SimPresetParams& preset) noexcept {
+    switch (preset.preset_class) {
+        case fpv::DronePresetClass::Freestyle51In:
+            return 0.2262f; // 5.1" 6S @ SoC 0.90 (measured 0.2229..0.2313)
+        case fpv::DronePresetClass::Freestyle35In:
+            return 0.2224f; // 3.5" 4S @ SoC 0.90 (measured 0.2192..0.2275)
+        case fpv::DronePresetClass::Whoop31_40mm:
+            if (preset.battery_class == fpv::BatteryPresetClass::Whoop1S_LiHV_PH20) {
+                return 0.3640f; // 65mm 1S PH2.0 @ SoC 0.90
+            }
+            return (preset.rotor_radius_m > 0.018f) ? 0.3238f : 0.3284f; // 75mm vs 65mm BT2.0 @ SoC 0.90
+        default:
+            return 0.2262f;
+    }
+}
 
 // =============================================================================
 // CLI Configuration
@@ -686,10 +703,15 @@ int main(int argc, char** argv) {
                         hid_radio.DeviceInfo().product_name.c_str());
         }
 
+        const float hover_duty_0_1 = PresetCalibratedHoverDuty(ctx->preset);
+        const float hover_crsf_norm =
+            fpv::hil::ComputeGamepadHoverNorm(hover_duty_0_1, simitl.GetPidConfig().motor_idle_0_1);
+
         fpv::hil::GamepadConfig gp_cfg{};
         gp_cfg.throttle_mode = ctx->cli.gamepad_linear
                                    ? fpv::hil::GamepadThrottleMode::LinearFull
                                    : fpv::hil::GamepadThrottleMode::CenterHover;
+        gp_cfg.hover_norm    = hover_crsf_norm;
         gp_cfg.start_armed   = true;
         gp_cfg.start_mode    = ctx->cli.start_mode;
         gp_cfg.invert_roll   = ctx->cli.invert_roll;
@@ -711,12 +733,12 @@ int main(int argc, char** argv) {
                 "(RDR2 keyboard fallback active: W/S=Thr A/D=Yaw Arrows=Pitch/Roll Space=Arm Tab=LEVEL/ACRO/3D)\n");
         }
 
-        // Default armed gentle hover command when no external controller or keyboard is active
+        // Default armed neutral hover command when no external controller or keyboard is active
         FpvCrsfPacket tx_pkt{};
         for (uint32_t c = 0; c < FPV_CRSF_CHANNEL_COUNT; ++c) {
             tx_pkt.ch_11bit[c] = FPV_CRSF_CHANNEL_MID;
         }
-        tx_pkt.ch_11bit[2] = FpvFloatToCrsf11Bit(-0.35f); // ~32.5% hover throttle
+        tx_pkt.ch_11bit[2] = FpvFloatToCrsf11Bit(hover_crsf_norm);
         tx_pkt.ch_11bit[4] = FPV_CRSF_CHANNEL_MAX;         // AUX1 = Armed
         tx_pkt.ch_11bit[5] = (ctx->cli.start_mode == fpv::hil::GamepadFlightMode::Level)
                                  ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;
@@ -963,13 +985,16 @@ int main(int argc, char** argv) {
 
             // Downward Jolt terrain probe directly under quad so Core 8 tracks real ground elevation
             // accurately across canyons/hills for crash auto-cut and Farassat 1A ground reflections
-            const fpv::Vec3f ray_orig = fpv::ToVec3f(pose.pos_curr_world) + fpv::Vec3f{0.0f, 0.0f, 0.15f};
-            const auto g_hit          = ctx->jolt_cache->CastRay(ray_orig, fpv::Vec3f{0.0f, 0.0f, -30.0f});
+            const auto g_hit = ctx->jolt_cache->QueryTerrainHeight(
+                static_cast<float>(pose.pos_curr_world.x),
+                static_cast<float>(pose.pos_curr_world.y),
+                static_cast<float>(pose.pos_curr_world.z) + 0.15f,
+                30.0f);
             JoltGroundProbeMsg g_msg{};
-            if (g_hit.hit && std::isfinite(g_hit.position.z) &&
-                static_cast<double>(g_hit.position.z) <= pose.pos_curr_world.z + 0.05) {
+            if (g_hit.hit && std::isfinite(g_hit.height_z_m) &&
+                static_cast<double>(g_hit.height_z_m) <= pose.pos_curr_world.z + 0.05) {
                 g_msg.valid      = 1u;
-                g_msg.ground_z_m = g_hit.position.z;
+                g_msg.ground_z_m = g_hit.height_z_m;
             }
             ctx->ccd_to_hil_ground.publish(g_msg);
         }
@@ -1200,6 +1225,8 @@ int main(int argc, char** argv) {
                         gpu_engine.uploadSdfBricks(nullptr, 0u, false);
                     }
                 }
+
+                gpu_engine.setAntennaDirections(dmsg.drone_ant_dir_world, fpv::Vec3f{0.0f, 0.0f, 1.0f});
 
                 fpv::gpu::RotorWakeProbe64 probe_out{};
                 fpv::gpu::RfChannelState   rf_out{};
@@ -1729,12 +1756,13 @@ int main(int argc, char** argv) {
             // 7. Dispatch GPU wake splat & 64-station probe -> Core 15 (every 2 frames @ 8 kHz = 4 kHz)
             if ((frame_counter & 1ULL) == 0ULL) {
                 GpuDispatchMsg gmsg{};
-                gmsg.step_64k         = phys.state.step_64k;
-                gmsg.drone_pos_world  = fpv::ToVec3f(phys.state.pos_world_m);
-                gmsg.pilot_pos_world  = pilot_pos_world;
-                gmsg.ambient_wind_mps = ambient_wind_mps;
-                gmsg.splat            = splat;
-                gmsg.reset_flow_epoch = reset_flow_epoch;
+                gmsg.step_64k            = phys.state.step_64k;
+                gmsg.drone_pos_world     = fpv::ToVec3f(phys.state.pos_world_m);
+                gmsg.drone_ant_dir_world = fpv::ToVec3f(phys.state.orientation.rotate(fpv::Vec3d{0.0, 0.0, 1.0}));
+                gmsg.pilot_pos_world     = pilot_pos_world;
+                gmsg.ambient_wind_mps    = ambient_wind_mps;
+                gmsg.splat               = splat;
+                gmsg.reset_flow_epoch    = reset_flow_epoch;
                 ComputeRotorProbeWorldPositions(phys.state, ctx->preset, phys.rotors, gmsg.probe_pos_world);
                 ctx->hil_to_gpu_dispatch.publish(gmsg);
             }

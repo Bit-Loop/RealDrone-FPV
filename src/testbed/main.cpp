@@ -199,7 +199,7 @@ int main(int argc, char** argv) {
     const bool arena_ok = arena.allocate(arena_cfg);
     const fpv::sys::ArenaLayout layout = arena.layout();
 
-    std::printf("[1/5] Topology & Scalable DDR5 Arena:\n");
+    std::printf("[1/6] Topology & Scalable DDR5 Arena:\n");
     std::printf("  %s\n", fpv::sys::FormatTopologySummary(topo).c_str());
     std::printf("  Pinned Core 8 Role: %s (observed CPU=%d, BEMT SIMD=%s, Audio SIMD=%s)\n",
                 pinned_ok ? "OK" : "FALLBACK", observed_cpu,
@@ -433,6 +433,9 @@ int main(int argc, char** argv) {
         if (gpu_active && ((s + 1u) % 160u) == 0u) {
             fpv::Vec3f probe_pts[fpv::kWakeProbeStations];
             FillProbePositionsWorld(phys.state, preset, phys.rotors, probe_pts);
+            gpu_engine.setAntennaDirections(
+                fpv::ToVec3f(phys.state.orientation.rotate(fpv::Vec3d{0.0, 0.0, 1.0})),
+                fpv::Vec3f{0.0f, 0.0f, 1.0f});
             if (gpu_engine.stepInner4kHz(
                     fpv::ToVec3f(phys.state.pos_world_m),
                     scene.pilot_pos_world,
@@ -477,7 +480,7 @@ int main(int argc, char** argv) {
     fpv::shm::ShmHostRenderSnapshot verify_snap{};
     require(shm_client.readLatestRenderSnapshot(verify_snap), "Client must read tear-free render snapshot over SHM");
 
-    std::printf("[2/5] Hover Ground Effect & Split-S Propwash Flight (0.25 s = %u sub-steps):\n", kFlightSubsteps);
+    std::printf("[2/6] Hover Ground Effect & Split-S Propwash Flight (0.25 s = %u sub-steps):\n", kFlightSubsteps);
     std::printf("  Preset        : %s | Wall=%.1f ms (%.2f us/substep incl. SimITL+Audio+GPU)\n",
                 preset.name, flight_wall_ms, (flight_wall_ms * 1000.0) / kFlightSubsteps);
     std::printf("  Aero & Pack   : peak_thrust=%.2f N | Vbat=%.2fV -> %.2fV sag | pos=(%.2f, %.2f, %.2f)m\n",
@@ -586,7 +589,7 @@ int main(int argc, char** argv) {
         rewind_buf.record(post_crash_snap);
     }
 
-    std::printf("[3/5] 32 kHz JoltPhysics Swept Blade-Chipping & 1P Gyro Vibration:\n");
+    std::printf("[3/6] 32 kHz JoltPhysics Swept Blade-Chipping & 1P Gyro Vibration:\n");
     std::printf("  Wall Strike   : any_hit=%s | hits=%u | min_intact_mask=0x%04X | max_imbalance=%.2e kg*m | Jx=%.3f N*s\n",
                 sweep_res.any_hit ? "YES" : "NO", sweep_res.hit_count, min_intact_mask,
                 max_imbalance, sweep_res.total_impulse_world.x);
@@ -600,7 +603,7 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // Stage 4: 5.8 GHz ITU-R P.2040-3 Volumetric Multipath RF Occlusion
     // -------------------------------------------------------------------------
-    std::printf("[4/5] 5.8 GHz ITU-R P.2040-3 Multipath RF Ray-Marcher:\n");
+    std::printf("[4/6] 5.8 GHz ITU-R P.2040-3 Multipath RF Ray-Marcher:\n");
 #if defined(REALDRONE_HAS_CUDA)
     if (gpu_active) {
         fpv::gpu::RfChannelState rf_los{};
@@ -664,10 +667,7 @@ int main(int argc, char** argv) {
         wav_ok = fpv::testbed::WriteStereoWavPcm16(cli.wav_path, recorded_audio_lr, fpv::kAudioSampleRateHz, true);
     }
 
-    const double total_wall_ms =
-        std::chrono::duration<double, std::milli>(SteadyClock::now() - total_t0).count();
-
-    std::printf("[5/5] F9 Instant Rewind, Lossless .bbl & Farassat 1A 48 kHz WAV Export:\n");
+    std::printf("[5/6] F9 Instant Rewind, Lossless .bbl & Farassat 1A 48 kHz WAV Export:\n");
     std::printf("  F9 Rewind     : ok=%s | restored_t=%.3f s | all_blades_0xFFFF=%s\n",
                 rewound_ok ? "YES" : "NO",
                 static_cast<double>(rewound.sim_time_ns) * 1e-9,
@@ -688,6 +688,99 @@ int main(int argc, char** argv) {
     require(audio_stats.num_frames > 8000u && audio_stats.nan_or_inf_count == 0u &&
                 audio_stats.peak_abs > 1e-4f && wav_ok,
             "Farassat 1A must emit finite non-silent 48 kHz stereo WAV");
+
+    // -------------------------------------------------------------------------
+    // Stage 6: Betaflight Actual Rates, VRS Propwash Descent & 3D Reverse Mode
+    // -------------------------------------------------------------------------
+    const auto& pid_cfg = simitl.GetPidConfig();
+    const float rate_quarter = fpv::hil::SimitlAdapter::EvalActualRateDps(
+        0.25f, pid_cfg.center_sensitivity_dps[0], pid_cfg.max_rate_dps[0], pid_cfg.rate_expo[0]);
+    const float rate_full = fpv::hil::SimitlAdapter::EvalActualRateDps(
+        1.00f, pid_cfg.center_sensitivity_dps[0], pid_cfg.max_rate_dps[0], pid_cfg.rate_expo[0]);
+
+    // 6A. Vertical Vortex Ring State (VRS) descent into own wake (vc / vh ~ -0.85 across any preset)
+    fpv::aero::QuadPhysicsEngine64kHz phys_vrs{};
+    fpv::aero::InitQuadPhysicsEngine(phys_vrs, preset, fpv::Vec3d{0.0, 0.0, 40.0}, 0.90);
+    phys_vrs.enable_ground_plane = false;
+    const float vrs_hover_cmd[4] = {0.42f, 0.42f, 0.42f, 0.42f};
+    float peak_vrs_intensity = 0.0f;
+    fpv::AeroFeedbackPacket fb_vrs{};
+    for (uint32_t s = 0; s < 6400u; ++s) { // 100 ms: 50 ms spin-up + 50 ms VRS descent
+        if (s == 3200u) {
+            const double disk_area = fpv::kPi * static_cast<double>(preset.rotor_radius_m) *
+                                     static_cast<double>(preset.rotor_radius_m);
+            const double t_rotor   = std::max(0.01, static_cast<double>(fb_vrs.total_thrust_n) * 0.25);
+            const double vh_actual = std::sqrt(t_rotor / (2.0 * static_cast<double>(phys_vrs.air_density_kgm3) * disk_area));
+            phys_vrs.state.vel_world_mps = {0.0, 0.0, -0.85 * vh_actual};
+        }
+        fb_vrs = fpv::aero::StepQuadSubstep64kHz(phys_vrs, vrs_hover_cmd, {0.0f, 0.0f, 0.0f});
+        if (s >= 3200u) {
+            for (int m = 0; m < fpv::kMaxMotors; ++m) {
+                peak_vrs_intensity = std::max(peak_vrs_intensity, phys_vrs.rotors[m].vrs_intensity);
+            }
+        }
+    }
+
+    // 6B. True 3D Bidirectional Reverse-Thrust Mode (AUX3 = MAX, negative throttle -> reverse spin & thrust)
+    fpv::aero::QuadPhysicsEngine64kHz phys_3d{};
+    fpv::aero::InitQuadPhysicsEngine(phys_3d, preset, fpv::Vec3d{0.0, 0.0, 30.0}, 0.95);
+    phys_3d.enable_ground_plane = false;
+    fpv::hil::SimitlAdapter simitl_3d{};
+    const FpvFirmwareVTable* vtable_3d = simitl_3d.BindAndGetVTable();
+    simitl_3d.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+    FpvMultiRateScheduler sched_3d{};
+    FpvSchedulerInit(&sched_3d, vtable_3d, FPV_IMU_ICM42688P_8KHZ, preset.elrs_rate_hz, 0);
+    FpvElrsLinkModel elrs_3d{};
+    FpvElrsLinkInit(&elrs_3d, preset.elrs_rate_hz, 0, 10000u, 0.0f, 0x3D3D3D3DULL);
+
+    FpvCrsfPacket tx_3d{};
+    for (uint32_t c = 0; c < FPV_CRSF_CHANNEL_COUNT; ++c) tx_3d.ch_11bit[c] = FPV_CRSF_CHANNEL_MID;
+    tx_3d.ch_11bit[2] = FpvFloatToCrsf11Bit(-0.55f); // Negative 3D throttle (reverse thrust)
+    tx_3d.ch_11bit[4] = FPV_CRSF_CHANNEL_MAX;        // AUX1 = Armed
+    tx_3d.ch_11bit[6] = FPV_CRSF_CHANNEL_MAX;        // AUX3 = 3D Mode
+    tx_3d.lq_percent  = 100u;
+    tx_3d.rf_mode     = FpvElrsRateToRfMode(preset.elrs_rate_hz);
+    tx_3d.rssi_dbm    = -50;
+    tx_3d.snr_db      = 12;
+    tx_3d.tx_power_mw = 250u;
+
+    float motors_3d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    fpv::AeroFeedbackPacket fb_3d{};
+    for (uint32_t s = 0; s < 6400u; ++s) { // 100 ms 3D reverse spin-up
+        fb_3d = fpv::aero::StepQuadSubstep64kHz(phys_3d, motors_3d, {0.0f, 0.0f, 0.0f});
+        FpvSchedulerStep64kHz(
+            &sched_3d, &elrs_3d,
+            fb_3d.gyro_aaf_dps, fb_3d.acc_aaf_g,
+            fb_3d.vbat_sag_v, fb_3d.vbat_ocv_v, fb_3d.ibat_a, fb_3d.erpm,
+            &tx_3d, false, motors_3d);
+    }
+    double mean_3d_omega_mag = 0.0;
+    for (int m = 0; m < fpv::kMaxMotors; ++m) mean_3d_omega_mag += phys_3d.powertrain.omega_mag_rad_s[m];
+    mean_3d_omega_mag *= 0.25;
+
+    std::printf("[6/6] Betaflight Actual Rates, VRS Propwash & True 3D Reverse-Thrust:\n");
+    std::printf("  Actual Rates  : stick(0.25)=%.1f dps (< linear %.1f) | stick(1.00)=%.1f dps\n",
+                rate_quarter, 0.25f * pid_cfg.max_rate_dps[0], rate_full);
+    std::printf("  VRS Descent   : peak_vrs_intensity=%.3f | finite=%s | z=%.2f m\n",
+                peak_vrs_intensity,
+                (std::isfinite(phys_vrs.state.pos_world_m.z) && std::isfinite(phys_vrs.state.vel_world_mps.z)) ? "YES" : "NO",
+                phys_vrs.state.pos_world_m.z);
+    std::printf("  3D Reverse    : mode_3d=%s | motor0=%.3f | mean_omega=%.1f rad/s | thrust=%.2f N\n",
+                simitl_3d.GetStats().mode_3d_active ? "YES" : "NO",
+                motors_3d[0], mean_3d_omega_mag, fb_3d.total_thrust_n);
+
+    require(rate_quarter > 0.0f && rate_quarter < 0.25f * pid_cfg.max_rate_dps[0] &&
+                std::fabs(rate_full - pid_cfg.max_rate_dps[0]) < 1.0f,
+            "Betaflight Actual Rates must deliver smooth center precision and exact max rate");
+    require(peak_vrs_intensity > 0.05f && std::isfinite(phys_vrs.state.pos_world_m.z),
+            "VRS vertical descent must engage Johnson/Leishman VRS cleanly with finite state");
+    require(simitl_3d.GetStats().mode_3d_active && motors_3d[0] < -0.10f &&
+                mean_3d_omega_mag < -50.0 && fb_3d.total_thrust_n < -0.05f &&
+                std::isfinite(phys_3d.state.pos_world_m.z),
+            "3D mode must spin rotors in reverse and generate finite negative axial thrust");
+
+    const double total_wall_ms =
+        std::chrono::duration<double, std::milli>(SteadyClock::now() - total_t0).count();
 
     std::printf("======================================================================\n");
     std::printf(" Total Stage 1 End-to-End Wall Time: %.1f ms | Failures: %d\n", total_wall_ms, failures);
