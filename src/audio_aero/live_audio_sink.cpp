@@ -37,9 +37,9 @@ bool LiveAudioSink::Start(fpv::shm::ShmAudioRing* ring, const LiveAudioConfig& c
     const uint32_t blk_bytes  = blk_frames * 2u * static_cast<uint32_t>(sizeof(float));
 
     pa_buffer_attr attr{};
-    attr.maxlength = blk_bytes * 6u;
-    attr.tlength   = blk_bytes * 2u; // ~10.6 ms target latency
-    attr.prebuf    = static_cast<uint32_t>(-1);
+    attr.maxlength = blk_bytes * 10u;
+    attr.tlength   = blk_bytes * 4u; // ~21.3 ms glitch-free PipeWire buffer
+    attr.prebuf    = blk_bytes * 2u;
     attr.minreq    = blk_bytes;
     attr.fragsize  = static_cast<uint32_t>(-1);
 
@@ -104,24 +104,30 @@ void LiveAudioSink::PlaybackThreadMain() {
     const float gain_step = 1.0f / 240.0f; // 5 ms click-free mute/unmute ramp
 
     while (!stop_req_.load(std::memory_order_acquire)) {
-        const uint64_t avail = ring_->write_frame.load(std::memory_order_acquire) -
-                               ring_->read_frame.load(std::memory_order_relaxed);
-        // If Core 14 jumped far ahead (e.g., after pause), fast-forward to keep latency < 25 ms
-        if (avail > static_cast<uint64_t>(blk) * 6ULL) {
-            const uint64_t target_r = ring_->write_frame.load(std::memory_order_acquire) -
-                                      static_cast<uint64_t>(blk) * 2ULL;
-            ring_->read_frame.store(target_r, std::memory_order_release);
+        const uint64_t w_now = ring_->write_frame.load(std::memory_order_acquire);
+        const uint64_t r_now = ring_->read_frame.load(std::memory_order_relaxed);
+        const uint64_t avail = (w_now >= r_now) ? (w_now - r_now) : 0ULL;
+
+        // If Core 14 jumped far ahead (e.g., after pause), fast-forward cleanly to keep latency < 45 ms
+        if (avail > static_cast<uint64_t>(blk) * 10ULL) {
+            ring_->read_frame.store(w_now - static_cast<uint64_t>(blk) * 3ULL, std::memory_order_release);
+            continue;
+        }
+
+        // Never pad partial reads with hard zeros (zero-gaps create 200 Hz static crackles!).
+        // Wait cleanly until a full contiguous block is available, or play silence if muted.
+        if (avail < static_cast<uint64_t>(blk)) {
+            if (muted_.load(std::memory_order_acquire) && cur_gain <= 1e-4f) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            continue;
         }
 
         const uint32_t popped = fpv::shm::ShmAudioRead(*ring_, buf.data(), blk);
-        if (popped == 0u) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            continue;
-        }
         if (popped < blk) {
-            std::memset(buf.data() + static_cast<std::size_t>(popped) * 2u,
-                        0,
-                        static_cast<std::size_t>(blk - popped) * 2u * sizeof(float));
+            continue;
         }
 
         const float target_gain = muted_.load(std::memory_order_acquire) ? 0.0f : cfg_.master_gain;
@@ -131,8 +137,9 @@ void LiveAudioSink::PlaybackThreadMain() {
             } else if (cur_gain > target_gain) {
                 cur_gain = std::max(target_gain, cur_gain - gain_step);
             }
-            const float l = std::tanh(buf[2u * i + 0u] * cur_gain * 3.0f);
-            const float r = std::tanh(buf[2u * i + 1u] * cur_gain * 3.0f);
+            // Gentle gain + soft limiter (avoid overdriving tanh into square-wave static)
+            const float l = std::tanh(buf[2u * i + 0u] * cur_gain * 1.4f);
+            const float r = std::tanh(buf[2u * i + 1u] * cur_gain * 1.4f);
             buf[2u * i + 0u] = l;
             buf[2u * i + 1u] = r;
         }

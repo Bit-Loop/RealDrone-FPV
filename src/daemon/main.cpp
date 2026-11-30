@@ -493,7 +493,7 @@ struct DaemonRuntimeContext {
     SpscQueue<GamepadActionMsg, 16>       gamepad_to_hil_actions;
     SpscLatestBox<PoseToCcdMsg>           hil_to_ccd_pose;
     SpscLatestBox<CcdContactMsg>          ccd_to_hil_contact;
-    SpscQueue<AudioEmitMsg, 16>           hil_to_audio_queue;
+    SpscQueue<AudioEmitMsg, 128>          hil_to_audio_queue;
     SpscLatestBox<GpuDispatchMsg>         hil_to_gpu_dispatch;
     SpscLatestBox<fpv::gpu::RotorWakeProbe64> gpu_to_hil_wake;
     SpscLatestBox<fpv::gpu::RfChannelState>   gpu_to_hil_rf;
@@ -952,9 +952,30 @@ int main(int argc, char** argv) {
                 continue;
             }
             const uint32_t reps = std::clamp(emit_msg->substeps_to_emit, 1u, 20u);
+            // Smoothly interpolate rotor azimuth across all 64 kHz sub-steps inside this IMU frame!
+            // Without per-substep phase advancement, Farassat 1A's 64 kHz finite-difference dF/dt
+            // sees an 8x step followed by 7 zeros -> harsh 8 kHz impulse static.
+            fpv::DroneState6DOF sub_state = emit_msg->state;
+            const double end_psi[fpv::kMaxMotors] = {
+                emit_msg->state.rotors.azimuth_rad[0],
+                emit_msg->state.rotors.azimuth_rad[1],
+                emit_msg->state.rotors.azimuth_rad[2],
+                emit_msg->state.rotors.azimuth_rad[3]
+            };
+            const fpv::Vec3d end_pos = emit_msg->state.pos_world_m;
+            const fpv::Vec3d vel_w   = emit_msg->state.vel_world_mps;
             for (uint32_t r = 0; r < reps; ++r) {
+                const double back_steps = static_cast<double>(reps - 1u - r);
+                const double back_dt    = back_steps * fpv::kMasterPhysicsDt;
+                sub_state.pos_world_m   = end_pos - vel_w * back_dt;
+                for (int m = 0; m < fpv::kMaxMotors; ++m) {
+                    double psi = std::fmod(end_psi[m] - static_cast<double>(emit_msg->state.rotors.omega_rad_s[m]) * back_dt,
+                                           fpv::kTwoPi);
+                    if (psi < 0.0) psi += fpv::kTwoPi;
+                    sub_state.rotors.azimuth_rad[m] = static_cast<float>(psi);
+                }
                 fpv::audio::StepFarassat1A_64kHz(
-                    *synth, emit_msg->state, ctx->preset, emit_msg->rotors, emit_msg->observer);
+                    *synth, sub_state, ctx->preset, emit_msg->rotors, emit_msg->observer);
             }
             if (auto* shm_region = ctx->shm.region()) {
                 const std::size_t drained =
@@ -1124,7 +1145,9 @@ int main(int argc, char** argv) {
 
         fpv::Vec3f pilot_pos_world{0.0f, -6.0f, 1.65f};
         fpv::Vec3f ambient_wind_mps{0.0f, 0.0f, 0.0f};
-        bool       paused        = false;
+        // In live interactive mode (--duration-ms == 0), stay quietly paused & muted until
+        // the host game sends LaunchDrone (F7) so props don't spin up before the game loads!
+        bool       paused        = (ctx->cli.duration_ms == 0ULL);
         uint8_t    osd_enabled   = 1u;
         uint8_t    rewind_active = 0u;
         uint32_t   link_mode     = 0u;
@@ -1432,10 +1455,19 @@ int main(int argc, char** argv) {
             p_msg.current_damage = phys.state.damage;
             ctx->hil_to_ccd_pose.publish(p_msg);
 
-            // 6. Push blade dipole state -> Core 14 (Farassat 1A stereo synthesis)
-            audio_msg_buf->state            = phys.state;
+            // 6. Push blade dipole state -> Core 14 (Farassat 1A stereo synthesis, onboard FPV mic perspective)
+            audio_msg_buf->state = phys.state;
+            // Onboard FPV camera mic moves with the airframe (zero frame-to-mic Doppler warble,
+            // full blade-tip rotational Mach & ground-reflection comb filtering preserved!)
+            audio_msg_buf->state.vel_world_mps = {0.0, 0.0, 0.0};
             for (int m = 0; m < fpv::kMaxMotors; ++m) audio_msg_buf->rotors[m] = phys.rotors[m];
-            audio_msg_buf->observer.pos_world_m = fpv::ToVec3d(pilot_pos_world);
+            {
+                const fpv::Vec3d cam_fwd = phys.state.orientation.rotate(fpv::Vec3d{1.0, 0.0, 0.0});
+                const fpv::Vec3d cam_rgt = phys.state.orientation.rotate(fpv::Vec3d{0.0, -1.0, 0.0});
+                audio_msg_buf->observer.pos_world_m     = phys.state.pos_world_m - cam_fwd * 0.65;
+                audio_msg_buf->observer.right_dir_world = cam_rgt;
+                audio_msg_buf->observer.ground_z_m      = phys.ground_z_m;
+            }
             audio_msg_buf->substeps_to_emit = substeps_per_frame;
             ctx->hil_to_audio_queue.tryPush(*audio_msg_buf);
 
