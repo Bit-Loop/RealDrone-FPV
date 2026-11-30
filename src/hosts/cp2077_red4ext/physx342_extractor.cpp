@@ -292,7 +292,7 @@ uint32_t PhysX342SceneExtractor::ExtractDirtyCellShapes(
         bool is_kinematic = false;
         if (const auto* dyn = hit.actor->is<physx::PxRigidDynamic>()) {
             is_dynamic   = true;
-            is_kinematic = (dyn->getRigidBodyFlags() & physx::PxRigidBodyFlag::eKINEMATIC) != 0;
+            is_kinematic = dyn->getRigidBodyFlags().isSet(physx::PxRigidBodyFlag::eKINEMATIC);
         }
 
         if (!ShouldExtractPhysxShape(kind, is_dynamic, is_kinematic)) {

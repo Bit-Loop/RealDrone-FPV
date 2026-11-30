@@ -139,6 +139,14 @@ bool WineShmClient::Connect(const ShmClientOptions& opts) noexcept {
         return false;
     }
 
+    host_engine_ = opts.host_engine;
+    observed_daemon_pid_.store(region_->header.daemon_pid, std::memory_order_release);
+    last_render_seq_.store(0ULL, std::memory_order_release);
+    restart_pending_.store(false, std::memory_order_release);
+    last_hb_value_.store(region_->header.daemon_heartbeat_ns.load(std::memory_order_acquire),
+                         std::memory_order_release);
+    last_hb_local_ns_.store(MonotonicNowNs(), std::memory_order_release);
+
     region_->header.host_pid    = CurrentProcessIdU32();
     region_->header.host_engine = static_cast<uint32_t>(opts.host_engine);
     region_->header.host_heartbeat_ns.store(MonotonicNowNs(), std::memory_order_release);
@@ -175,15 +183,58 @@ void WineShmClient::Disconnect() noexcept {
     }
 #endif
     backend_ = ShmBackendKind::None;
+    observed_daemon_pid_.store(0u, std::memory_order_release);
+    last_render_seq_.store(0ULL, std::memory_order_release);
+    restart_pending_.store(false, std::memory_order_release);
+    last_hb_value_.store(0ULL, std::memory_order_release);
+    last_hb_local_ns_.store(0ULL, std::memory_order_release);
 }
 
 bool WineShmClient::ReadLatestRenderSnapshot(fpv::shm::ShmHostRenderSnapshot& out) const noexcept {
     if (!region_) return false;
-    return fpv::shm::ShmReadLatestRenderSnapshot(region_->render_ring, out);
+    // Reject reads while daemon is shut down or mid-ShmInitializeRegion() (daemon_ready == 0)
+    if (!fpv::shm::ShmValidateHeader(*region_)) {
+        return false;
+    }
+
+    // Hot-swap resilience on same /dev/shm inode: detect daemon restart via either daemon_pid
+    // change OR render_ring.write_seq resetting below our last observed sequence number.
+    const uint32_t cur_pid   = region_->header.daemon_pid;
+    const uint32_t prev_pid  = observed_daemon_pid_.load(std::memory_order_acquire);
+    const uint64_t cur_wseq  = region_->render_ring.write_seq.load(std::memory_order_acquire);
+    const uint64_t prev_seq  = last_render_seq_.load(std::memory_order_acquire);
+
+    const bool pid_changed = (cur_pid != 0u && prev_pid != 0u && cur_pid != prev_pid);
+    const bool seq_reset   = (prev_seq > 0ULL && cur_wseq < prev_seq);
+
+    if (pid_changed || seq_reset) {
+        observed_daemon_pid_.store(cur_pid, std::memory_order_release);
+        last_render_seq_.store(0ULL, std::memory_order_release);
+        daemon_restart_count_.fetch_add(1u, std::memory_order_acq_rel);
+        restart_pending_.store(true, std::memory_order_release);
+        last_hb_value_.store(region_->header.daemon_heartbeat_ns.load(std::memory_order_acquire),
+                             std::memory_order_release);
+        last_hb_local_ns_.store(MonotonicNowNs(), std::memory_order_release);
+
+        // ShmInitializeRegion zeroes host_connected/host_pid/host_engine — re-assert our attachment!
+        region_->header.host_pid    = CurrentProcessIdU32();
+        region_->header.host_engine = static_cast<uint32_t>(host_engine_);
+        region_->header.host_heartbeat_ns.store(MonotonicNowNs(), std::memory_order_release);
+        region_->header.host_connected.store(1u, std::memory_order_release);
+    } else if (cur_pid != 0u && prev_pid == 0u) {
+        observed_daemon_pid_.store(cur_pid, std::memory_order_release);
+    }
+
+    if (!fpv::shm::ShmReadLatestRenderSnapshot(region_->render_ring, out)) {
+        return false;
+    }
+
+    last_render_seq_.store(out.seq, std::memory_order_release);
+    return true;
 }
 
 uint64_t WineShmClient::PublishHostEnv(const fpv::shm::ShmHostEnvInput& env) noexcept {
-    if (!region_) return 0ULL;
+    if (!region_ || !fpv::shm::ShmValidateHeader(*region_)) return 0ULL;
     return fpv::shm::ShmPublishHostEnv(region_->env_ring, env);
 }
 
@@ -195,7 +246,7 @@ bool WineShmClient::PushCommand(
     const fpv::Quatd& orientation,
     uint64_t timestamp_ns) noexcept
 {
-    if (!region_) return false;
+    if (!region_ || !fpv::shm::ShmValidateHeader(*region_)) return false;
     fpv::shm::ShmCommandEvent ev{};
     ev.timestamp_ns = (timestamp_ns != 0ULL) ? timestamp_ns : MonotonicNowNs();
     ev.type         = type;
@@ -207,26 +258,48 @@ bool WineShmClient::PushCommand(
 }
 
 bool WineShmClient::PushCollisionChunk(const fpv::shm::ShmCollisionChunkMsg& msg) noexcept {
-    if (!region_) return false;
+    if (!region_ || !fpv::shm::ShmValidateHeader(*region_)) return false;
     return fpv::shm::ShmPushCollisionChunk(region_->collision_ring, msg);
 }
 
 uint32_t WineShmClient::DrainAudioStereo(float* out_interleaved_lr, uint32_t max_frames) noexcept {
-    if (!region_) return 0u;
+    if (!region_ || !fpv::shm::ShmValidateHeader(*region_)) return 0u;
     return fpv::shm::ShmAudioRead(region_->audio_ring, out_interleaved_lr, max_frames);
 }
 
 void WineShmClient::UpdateHostHeartbeat(uint64_t now_ns) noexcept {
-    if (!region_) return;
+    if (!region_ || !fpv::shm::ShmValidateHeader(*region_)) return;
     region_->header.host_heartbeat_ns.store(now_ns, std::memory_order_release);
+    if (region_->header.host_connected.load(std::memory_order_acquire) == 0u) {
+        region_->header.host_pid    = CurrentProcessIdU32();
+        region_->header.host_engine = static_cast<uint32_t>(host_engine_);
+        region_->header.host_connected.store(1u, std::memory_order_release);
+    }
+}
+
+bool WineShmClient::ConsumeDaemonRestartFlag() noexcept {
+    return restart_pending_.exchange(false, std::memory_order_acq_rel);
 }
 
 bool WineShmClient::IsDaemonAlive(uint64_t now_ns, uint64_t timeout_ns) const noexcept {
     if (!region_) return false;
-    if (region_->header.daemon_ready.load(std::memory_order_acquire) != 1u) return false;
+    if (!fpv::shm::ShmValidateHeader(*region_)) return false;
     const uint64_t hb = region_->header.daemon_heartbeat_ns.load(std::memory_order_acquire);
     if (hb == 0ULL) return true; // Daemon initialized but hasn't ticked heartbeat yet
+#if defined(_WIN32)
+    // Under Wine, Win32 QPC steady_clock epoch can differ from Linux CLOCK_MONOTONIC,
+    // so track daemon heartbeat progression against local host monotonic time.
+    const uint64_t prev_hb = last_hb_value_.load(std::memory_order_acquire);
+    if (hb != prev_hb) {
+        last_hb_value_.store(hb, std::memory_order_release);
+        last_hb_local_ns_.store(now_ns, std::memory_order_release);
+        return true;
+    }
+    const uint64_t last_local = last_hb_local_ns_.load(std::memory_order_acquire);
+    return (now_ns <= last_local) || ((now_ns - last_local) <= timeout_ns);
+#else
     return (now_ns <= hb) || ((now_ns - hb) <= timeout_ns);
+#endif
 }
 
 #if !defined(_WIN32)

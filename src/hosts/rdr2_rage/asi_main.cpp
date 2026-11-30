@@ -155,6 +155,7 @@ struct QueuedKeyEvent {
 HMODULE                                       g_asi_module = nullptr;
 std::string                                   g_asi_dir;
 std::mutex                                    g_key_mutex;
+std::mutex                                    g_lifecycle_mutex;
 std::vector<QueuedKeyEvent>                   g_key_queue;
 std::atomic<bool>                             g_shutdown_requested{false};
 fpv::rdr2::Rdr2PeAudit                        g_pe_audit{};
@@ -280,11 +281,34 @@ void ScriptMain() {
     uint64_t reconnect_ticks = 0ULL;
 
     while (!g_shutdown_requested.load(std::memory_order_acquire)) {
-        // Retry zero-copy SHM attach periodically if daemon starts after RDR2.exe
-        if (!g_shm_client->IsConnected() && (++reconnect_ticks % 120ULL == 0ULL)) {
+        const uint64_t now_ns = fpv::rdr2::WineShmClient::MonotonicNowNs();
+
+        // Retry zero-copy SHM attach periodically if daemon starts after RDR2.exe or recreates inode
+        ++reconnect_ticks;
+        if (!g_shm_client->IsConnected() && (reconnect_ticks % 120ULL == 0ULL)) {
             if (g_shm_client->Connect(shm_opts)) {
                 g_vulkan_hook->BindShmClient(g_shm_client.get());
                 LogAsi("Attached to CCD1 SHM bridge on retry.");
+                if (g_world_streamer->IsActive()) {
+                    (void)g_shm_client->PushCommand(
+                        fpv::shm::ShmCommandType::LaunchDrone,
+                        0u, 0.0f,
+                        g_world_streamer->HomePosWorld() + fpv::Vec3d{0.0, 0.0, 1.25});
+                }
+            }
+        } else if (g_shm_client->IsConnected() && (reconnect_ticks % 180ULL == 0ULL) &&
+                   !g_shm_client->IsDaemonAlive(now_ns, 3000000000ULL)) {
+            // Daemon stopped or unlinked /dev/shm inode -> safely unbind Present thread before remapping
+            g_vulkan_hook->BindShmClient(nullptr);
+            if (g_shm_client->Connect(shm_opts)) {
+                g_vulkan_hook->BindShmClient(g_shm_client.get());
+                LogAsi("Re-attached to restarted CCD1 SHM bridge (new inode).");
+                if (g_world_streamer->IsActive()) {
+                    (void)g_shm_client->PushCommand(
+                        fpv::shm::ShmCommandType::LaunchDrone,
+                        0u, 0.0f,
+                        g_world_streamer->HomePosWorld() + fpv::Vec3d{0.0, 0.0, 1.25});
+                }
             }
         }
 
@@ -312,14 +336,30 @@ void ScriptMain() {
 
         if (g_world_streamer->IsActive() && g_shm_client->IsConnected()) {
             fpv::shm::ShmHostRenderSnapshot snap{};
-            if (g_shm_client->ReadLatestRenderSnapshot(snap)) {
+            const bool have_snap = g_shm_client->ReadLatestRenderSnapshot(snap);
+            if (g_shm_client->ConsumeDaemonRestartFlag()) {
+                // Same-inode daemon restart reset write_seq & paused state -> re-sync flight session!
+                (void)g_shm_client->PushCommand(
+                    fpv::shm::ShmCommandType::LaunchDrone,
+                    0u, 0.0f,
+                    g_world_streamer->HomePosWorld() + fpv::Vec3d{0.0, 0.0, 1.25});
+                const auto cur_mode = g_vulkan_hook->GetOverlayMode();
+                if (cur_mode == fpv::rdr2::OverlayMode::AnalogNtsc ||
+                    cur_mode == fpv::rdr2::OverlayMode::HdZero36Slice) {
+                    (void)g_shm_client->PushCommand(
+                        fpv::shm::ShmCommandType::SetLinkMode,
+                        static_cast<uint32_t>(cur_mode));
+                }
+                LogAsi("Detected same-inode CCD1 daemon restart — re-synced active FPV flight.");
+            }
+            if (have_snap) {
                 const fpv::rdr2::VulkanHookStats vstats = g_vulkan_hook->GetStats();
                 const uint32_t vp_w = vstats.swapchain_width  ? vstats.swapchain_width  : 2560u;
                 const uint32_t vp_h = vstats.swapchain_height ? vstats.swapchain_height : 1440u;
                 const float dt_s = std::max(0.001f, g_native_backend.GetFrameTime());
                 const fpv::rdr2::HostKeyboardPilotState kbd = kbd_pilot.Sample(dt_s);
                 g_world_streamer->TickStreaming(
-                    snap, g_shm_client.get(), fpv::rdr2::WineShmClient::MonotonicNowNs(), vp_w, vp_h, &kbd);
+                    snap, g_shm_client.get(), now_ns, vp_w, vp_h, &kbd);
             }
         }
 
@@ -364,7 +404,8 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID /*lpReserved*/) {
                 Sleep(50);
                 for (int tries = 0; tries < 6000 && !g_shutdown_requested.load(std::memory_order_acquire); ++tries) {
                     if (GetModuleHandleW(L"vulkan-1.dll") != nullptr) {
-                        if (g_vulkan_hook &&
+                        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+                        if (!g_shutdown_requested.load(std::memory_order_acquire) && g_vulkan_hook &&
                             g_vulkan_hook->Install(nullptr, fpv::rdr2::Rdr2GraphicsApi::Vulkan, shader_dir)) {
                             LogAsi("Early vulkan-1.dll watcher attached before VkDevice creation.");
                         }
@@ -382,11 +423,13 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID /*lpReserved*/) {
         case DLL_PROCESS_DETACH: {
             g_shutdown_requested.store(true, std::memory_order_release);
             keyboardHandlerUnregister(OnKeyboardMessage);
+            std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
             // GUARANTEED CLEAR_FOCUS (0x86CCAF7CE493EFBE) + ped restoration on DLL unload!
             if (g_world_streamer) {
                 g_world_streamer->ForceEmergencyCleanup();
             }
             if (g_vulkan_hook) {
+                g_vulkan_hook->BindShmClient(nullptr);
                 g_vulkan_hook->Uninstall();
             }
             if (g_shm_client) {

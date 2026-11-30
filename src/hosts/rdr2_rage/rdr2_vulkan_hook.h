@@ -44,13 +44,21 @@ enum class OverlayMode : uint8_t {
     Disabled      = 3  // Overlay bypassed
 };
 
+// Swapchain transfer-function encoding used to prevent double-gamma / washed-out blacks / HDR clipping.
+enum class SwapchainColorEncoding : uint32_t {
+    UnormSrgbEncoded = 0u, // UNORM SDR buffer storing sRGB-encoded pixels (e.g. B8G8R8A8_UNORM)
+    HardwareSrgb     = 1u, // Hardware _SRGB buffer (e.g. B8G8R8A8_SRGB, auto EOTF/OETF)
+    Hdr10Pq          = 2u, // HDR10 ST.2084 PQ (A2B10G10R10_UNORM + VK_COLOR_SPACE_HDR10_ST2084_EXT)
+    HdrScRgbLinear   = 3u  // HDR scRGB linear FP16 (R16G16B16A16_SFLOAT, 1.0 = 80 nits)
+};
+
 // Exact std140 mirror of RotorDiskGpu in shaders/rdr2_rotor_cone.frag
 struct alignas(16) RotorDiskGpuUbo {
     float world_to_rotor_local[16]; // Column-major 4x4 matrix (camera/body space -> rotor hub space)
     float geom_params[4];           // [R, r_hub, e_beta, tan(beta_0)]
     float spin_params[4];           // [omega_rad_s, psi0_rad, num_blades, mean_chord_proj]
     float blade_max_radius[4];      // Surviving radius r_max[0..3] from uint16_t intact_mask[m][b]
-    float blade_color_tint[4];      // Polycarbonate albedo (rgb) + base opacity (a)
+    float blade_color_tint[4];      // Linear polycarbonate albedo (rgb) + base opacity (a)
 };
 static_assert(sizeof(RotorDiskGpuUbo) == 128, "RotorDiskGpuUbo must match std140 128-byte layout");
 
@@ -61,9 +69,10 @@ struct alignas(16) Rdr2RotorOverlayUbo {
     float           cam_up[4];          // xyz = camera up in body frame, w = tanHalfFovY
     float           cam_forward[4];     // xyz = camera forward in body frame, w = readoutTimeSec
     float           timing_viewport[4]; // xy = invViewportSize, z = exposureTimeSec, w = activeRotorCount
+    float           color_params[4];    // x = SwapchainColorEncoding, y = hdrPaperWhiteNits, zw = reserved
     RotorDiskGpuUbo rotors[4];
 };
-static_assert(sizeof(Rdr2RotorOverlayUbo) == 80 + 4 * 128,
+static_assert(sizeof(Rdr2RotorOverlayUbo) == 96 + 4 * 128,
               "Rdr2RotorOverlayUbo must match std140 layout of rdr2_rotor_cone.frag");
 
 // Exact push-constant mirror of RfLinkPushConstants in shaders/rdr2_rf_postprocess.frag
@@ -74,7 +83,7 @@ struct RfLinkPushConstantsGpu {
     float    ghost_gain      = 0.0f;
     uint32_t link_mode       = 0u; // 0 = Analog NTSC, 1 = HDZero 36-slice, 2 = Clean pass-through
     uint32_t frame_seed      = 0u;
-    uint32_t osd_flags       = 1u; // bit 0: OSD enable, bit 1: OSD pre-RF (Analog MAX7456)
+    uint32_t osd_flags       = 1u; // bit 0: OSD enable, bit 1: OSD pre-RF, bits 2..3: SwapchainColorEncoding
     float    osd_opacity     = 1.0f;
 };
 static_assert(sizeof(RfLinkPushConstantsGpu) == 32,
@@ -111,6 +120,16 @@ struct VulkanHookStats {
 // Parses RDR2's Documents/.../Settings/system.xml to detect kSettingAPI_Vulkan vs kSettingAPI_DX12.
 Rdr2GraphicsApi DetectRdr2GraphicsApiFromXml(const std::string& system_xml_contents) noexcept;
 
+#if REALDRONE_HAS_VULKAN_HEADERS
+// Classifies a Vulkan swapchain (VkFormat, VkColorSpaceKHR) so shaders composite without double-gamma or HDR clipping.
+SwapchainColorEncoding ClassifySwapchainColorEncoding(
+    VkFormat format,
+    VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) noexcept;
+#endif
+
+// Estimates LiPo/LiHV series cell count (1S..12S) from pack OCV/sag voltage for Betaflight per-cell OSD & LOW BATT.
+uint32_t EstimateLipoCellCount(float vbat_ocv_v, float vbat_sag_v) noexcept;
+
 // Computes surviving outer blade radius [m] from 16-station __mmask16 damage bitmask.
 float ComputeSurvivingRadiusFromMask(
     uint16_t intact_mask,
@@ -123,13 +142,16 @@ Rdr2RotorOverlayUbo BuildRotorOverlayUbo(
     uint32_t viewport_width,
     uint32_t viewport_height,
     float readout_time_sec = 0.0083f,
-    float exposure_time_sec = 0.0010f) noexcept;
+    float exposure_time_sec = 0.0010f,
+    SwapchainColorEncoding color_encoding = SwapchainColorEncoding::UnormSrgbEncoded,
+    float hdr_paper_white_nits = 203.0f) noexcept;
 
 // Builds push constants for shaders/rdr2_rf_postprocess.frag from RF channel telemetry & overlay mode.
 RfLinkPushConstantsGpu BuildRfLinkPushConstants(
     const fpv::shm::ShmHostRenderSnapshot& snap,
     OverlayMode mode,
-    uint32_t frame_seed) noexcept;
+    uint32_t frame_seed,
+    SwapchainColorEncoding color_encoding = SwapchainColorEncoding::UnormSrgbEncoded) noexcept;
 
 // Exact C++20 analytical mirror of IntegrateWrappedBladeSweep in HLSL & GLSL shaders.
 float IntegrateWrappedBladeSweepCpu(float phi0, float d_phi, float blade_arc_w) noexcept;

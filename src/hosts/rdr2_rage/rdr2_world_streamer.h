@@ -47,7 +47,7 @@ struct StreamerConfig {
     float    ground_probe_range_m = 14.0f;
     float    hit_patch_half_m     = 0.35f;
     uint32_t max_probes_per_tick  = 8u;
-    float    fpv_near_clip_m      = 0.05f;
+    float    fpv_near_clip_m      = 0.12f; // Prevents distant RAGE terrain Z-fighting; Vulkan overlay renders props at 0.005 m independently
     float    default_fov_deg      = 120.0f;
     float    cmos_readout_time_s  = 0.0083f; // ~8.3 ms typical FPV rolling shutter
     float    cmos_exposure_time_s = 0.0010f; // 1/1000 s electronic shutter
@@ -152,8 +152,9 @@ public:
 
 private:
     struct PendingProbe {
-        RageHandle handle = 0;
-        ProbeRole  role   = ProbeRole::CenterVelocity;
+        RageHandle handle    = 0;
+        ProbeRole  role      = ProbeRole::CenterVelocity;
+        uint8_t    age_ticks = 0u;
     };
 
     void PollAndFlushPendingProbes(const WeatherEnvSample& weather, WineShmClient* shm);

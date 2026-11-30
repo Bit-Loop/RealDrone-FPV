@@ -50,6 +50,26 @@ inline void WriteOsdString(OsdCellGrid& grid, uint8_t row, uint8_t col, const ch
     }
 }
 
+inline void WriteOsdCentered(OsdCellGrid& grid, uint8_t row, const char* text) noexcept {
+    if (!text || row >= grid.rows) return;
+    const size_t len = std::strlen(text);
+    const uint8_t col = (len < grid.cols) ? static_cast<uint8_t>((grid.cols - len) / 2u) : 0u;
+    WriteOsdString(grid, row, col, text);
+}
+
+inline void WriteOsdRightAligned(OsdCellGrid& grid, uint8_t row, uint8_t right_margin, const char* text) noexcept {
+    if (!text || row >= grid.rows) return;
+    const size_t len = std::strlen(text);
+    const size_t end = (grid.cols > right_margin) ? static_cast<size_t>(grid.cols - right_margin) : 0u;
+    const uint8_t col = (len <= end) ? static_cast<uint8_t>(end - len) : 0u;
+    WriteOsdString(grid, row, col, text);
+}
+
+inline float SmoothStepF(float edge0, float edge1, float x) noexcept {
+    const float t = std::clamp((x - edge0) / std::max(edge1 - edge0, 1e-6f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 inline void SetColumnMajorTranslation(float m[16], float tx, float ty, float tz) noexcept {
     std::memset(m, 0, sizeof(float) * 16u);
     m[0]  = 1.0f;
@@ -89,6 +109,48 @@ Rdr2GraphicsApi DetectRdr2GraphicsApiFromXml(const std::string& system_xml_conte
     return Rdr2GraphicsApi::Unknown;
 }
 
+#if REALDRONE_HAS_VULKAN_HEADERS
+SwapchainColorEncoding ClassifySwapchainColorEncoding(
+    VkFormat format,
+    VkColorSpaceKHR color_space) noexcept
+{
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+            return SwapchainColorEncoding::HardwareSrgb;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+            return SwapchainColorEncoding::HdrScRgbLinear;
+        default:
+            break;
+    }
+    if (color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        return SwapchainColorEncoding::Hdr10Pq;
+    }
+    if (color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ||
+        color_space == VK_COLOR_SPACE_BT709_LINEAR_EXT ||
+        color_space == VK_COLOR_SPACE_BT2020_LINEAR_EXT) {
+        return SwapchainColorEncoding::HdrScRgbLinear;
+    }
+    return SwapchainColorEncoding::UnormSrgbEncoded;
+}
+#endif
+
+uint32_t EstimateLipoCellCount(float vbat_ocv_v, float vbat_sag_v) noexcept {
+    const float v_ref = (vbat_ocv_v > 0.5f) ? vbat_ocv_v : vbat_sag_v;
+    if (v_ref <= 0.5f) {
+        return 0u;
+    }
+    if (v_ref <= 4.55f)  return 1u; // 1S LiPo / LiHV whoop (3.0..4.35V)
+    if (v_ref <= 8.90f)  return 2u; // 2S
+    if (v_ref <= 13.10f) return 3u; // 3S
+    if (v_ref <= 17.60f) return 4u; // 4S (12.8..17.4V)
+    if (v_ref <= 26.50f) return 6u; // 6S freestyle (18.0..26.1V — avoids sagged 6S misreading as 5S)
+    return std::clamp(static_cast<uint32_t>(std::ceil(v_ref / 4.35f)), 1u, 12u);
+}
+
 float ComputeSurvivingRadiusFromMask(
     uint16_t intact_mask,
     float hub_radius_m,
@@ -116,7 +178,9 @@ Rdr2RotorOverlayUbo BuildRotorOverlayUbo(
     uint32_t viewport_width,
     uint32_t viewport_height,
     float readout_time_sec,
-    float exposure_time_sec) noexcept
+    float exposure_time_sec,
+    SwapchainColorEncoding color_encoding,
+    float hdr_paper_white_nits) noexcept
 {
     Rdr2RotorOverlayUbo ubo{};
 
@@ -178,6 +242,11 @@ Rdr2RotorOverlayUbo BuildRotorOverlayUbo(
     ubo.timing_viewport[2] = std::max(1e-6f, exposure_time_sec);
     ubo.timing_viewport[3] = static_cast<float>(fpv::kMaxMotors);
 
+    ubo.color_params[0] = static_cast<float>(static_cast<uint32_t>(color_encoding));
+    ubo.color_params[1] = (hdr_paper_white_nits > 10.0f) ? hdr_paper_white_nits : 203.0f;
+    ubo.color_params[2] = 0.0f;
+    ubo.color_params[3] = 0.0f;
+
     const float R          = (snap.rotor_radius_m > 0.0f) ? snap.rotor_radius_m : 0.06477f;
     const float r_hub      = (snap.hub_radius_m > 0.0f) ? snap.hub_radius_m : (0.15f * R);
     const float e_beta     = (snap.hinge_offset_m >= 0.0f) ? snap.hinge_offset_m : (0.15f * R);
@@ -208,10 +277,11 @@ Rdr2RotorOverlayUbo BuildRotorOverlayUbo(
             d.blade_max_radius[b] = std::clamp(r_max, 0.0f, R);
         }
 
-        // Translucent dark smoky polycarbonate blade albedo + opacity
-        d.blade_color_tint[0] = 0.14f;
-        d.blade_color_tint[1] = 0.16f;
-        d.blade_color_tint[2] = 0.19f;
+        // Translucent dark smoky polycarbonate blade albedo in LINEAR optical space + base opacity
+        // (sRGB equivalent ~ (0.16, 0.17, 0.20) before Fresnel rim specular; prevents washout on _SRGB!)
+        d.blade_color_tint[0] = 0.022f;
+        d.blade_color_tint[1] = 0.026f;
+        d.blade_color_tint[2] = 0.034f;
         d.blade_color_tint[3] = 0.78f;
     }
 
@@ -221,7 +291,8 @@ Rdr2RotorOverlayUbo BuildRotorOverlayUbo(
 RfLinkPushConstantsGpu BuildRfLinkPushConstants(
     const fpv::shm::ShmHostRenderSnapshot& snap,
     OverlayMode mode,
-    uint32_t frame_seed) noexcept
+    uint32_t frame_seed,
+    SwapchainColorEncoding color_encoding) noexcept
 {
     RfLinkPushConstantsGpu pc{};
     pc.sinr_db         = snap.rf.sinr_db;
@@ -231,32 +302,38 @@ RfLinkPushConstantsGpu BuildRfLinkPushConstants(
     pc.frame_seed      = frame_seed;
     pc.osd_opacity     = 0.95f;
 
+    const uint32_t color_bits = (static_cast<uint32_t>(color_encoding) & 3u) << 2u;
+
     switch (mode) {
         case OverlayMode::AnalogNtsc:
             pc.link_mode = 0u;
             // Analog MAX7456 OSD is injected BEFORE the 5.8 GHz VTX -> corrupted by sync-tear/snow too!
-            pc.osd_flags = (snap.osd_enabled ? 1u : 0u) | 2u;
+            pc.osd_flags = (snap.osd_enabled ? 1u : 0u) | 2u | color_bits;
             break;
         case OverlayMode::HdZero36Slice:
             pc.link_mode = 1u;
             // HDZero MSP DisplayPort OSD composites cleanly on goggle side post-RF slices
-            pc.osd_flags = (snap.osd_enabled ? 1u : 0u);
+            pc.osd_flags = (snap.osd_enabled ? 1u : 0u) | color_bits;
             break;
         case OverlayMode::CleanOsd:
             pc.link_mode = 2u;
-            pc.osd_flags = (snap.osd_enabled ? 1u : 0u);
+            pc.osd_flags = (snap.osd_enabled ? 1u : 0u) | color_bits;
             break;
         case OverlayMode::Disabled:
         default:
             pc.link_mode = 2u;
-            pc.osd_flags = 0u;
+            pc.osd_flags = color_bits;
             break;
     }
     return pc;
 }
 
 float IntegrateWrappedBladeSweepCpu(float phi0, float d_phi, float blade_arc_w) noexcept {
-    const float abs_sweep  = std::fabs(d_phi);
+    const float abs_sweep = std::fabs(d_phi);
+    if (abs_sweep < 1e-5f) {
+        const float s0 = phi0 - std::floor(phi0 / kTwoPiF) * kTwoPiF;
+        return (s0 <= blade_arc_w) ? 1.0f : 0.0f;
+    }
     const float full_turns = std::floor(abs_sweep / kTwoPiF);
     const float rem_sweep  = abs_sweep - full_turns * kTwoPiF;
 
@@ -265,7 +342,7 @@ float IntegrateWrappedBladeSweepCpu(float phi0, float d_phi, float blade_arc_w) 
 
     const float o1 = std::max(0.0f, std::min(s + rem_sweep, blade_arc_w) - std::max(s, 0.0f));
     const float o2 = std::max(0.0f, std::min(s + rem_sweep, kTwoPiF + blade_arc_w) - std::max(s, kTwoPiF));
-    return (full_turns * blade_arc_w + o1 + o2) / std::max(abs_sweep, 1e-5f);
+    return (full_turns * blade_arc_w + o1 + o2) / abs_sweep;
 }
 
 CpuRotorConeSample EvaluateRotorConeCpuReference(
@@ -346,7 +423,8 @@ CpuRotorConeSample EvaluateRotorConeCpuReference(
     const float d_psi_exp  = omega * exposure_time_sec;
     const float psi_read   = psi0 + omega * (v_scan * readout_time_sec);
 
-    float coverage_sum = 0.0f;
+    float coverage_sum    = 0.0f;
+    float chip_stress_glw = 0.0f;
     for (int b = 0; b < num_blades; ++b) {
         const float r_max_b = disk.blade_max_radius[b];
         if (r > r_max_b) {
@@ -354,25 +432,43 @@ CpuRotorConeSample EvaluateRotorConeCpuReference(
         }
         const float psi_blade_start = psi_read + (kTwoPiF * static_cast<float>(b)) / static_cast<float>(num_blades);
         const float rel_angle       = theta_hit - psi_blade_start + 0.5f * blade_arc;
-        const float tip_feather     = std::clamp((r_max_b - r) / std::max(0.03f * R, 1e-4f), 0.0f, 1.0f);
-        coverage_sum += tip_feather * IntegrateWrappedBladeSweepCpu(rel_angle, -d_psi_exp, blade_arc);
+        const bool  is_chipped      = (r_max_b < 0.97f * R);
+        const float feather_w       = std::max((is_chipped ? 0.015f : 0.03f) * R, 1e-4f);
+        const float tip_feather     = std::clamp((r_max_b - r) / feather_w, 0.0f, 1.0f);
+        const float blade_cov       = tip_feather * IntegrateWrappedBladeSweepCpu(rel_angle, -d_psi_exp, blade_arc);
+        coverage_sum += blade_cov;
+        if (is_chipped && blade_cov > 0.001f) {
+            const float dist_to_chip = std::max(r_max_b - r, 0.0f);
+            chip_stress_glw += blade_cov * (1.0f - SmoothStepF(0.0f, 0.06f * R, dist_to_chip)) * 0.08f;
+        }
     }
 
-    const float alpha = std::clamp(coverage_sum * disk.blade_color_tint[3], 0.0f, 1.0f);
+    const float coverage       = std::clamp(coverage_sum, 0.0f, 1.0f);
+    const float r_norm         = std::clamp((r - r_hub) / std::max(R - r_hub, 1e-4f), 0.0f, 1.0f);
+    const float radial_density = 1.0f + (0.76f - 1.0f) * (r_norm * r_norm);
+    const float alpha          = std::clamp(coverage * disk.blade_color_tint[3] * radial_density, 0.0f, 1.0f);
     if (alpha < 0.004f) {
         return out;
     }
 
-    const float fresnel = std::pow(std::clamp(1.0f - std::fabs(rd.z), 0.0f, 1.0f), 3.0f) * 0.25f;
+    const float inv_r     = 1.0f / std::max(r, 1e-5f);
+    const fpv::Vec3f cone_n = fpv::Vec3f{-k * p_loc.x * inv_r, -k * p_loc.y * inv_r, 1.0f}.normalized();
+    const float cos_theta = std::fabs(rd.normalized().dot(cone_n));
+    const float one_minus = std::clamp(1.0f - cos_theta, 0.0f, 1.0f);
+    const float fresnel   = 0.05f + 0.95f * std::pow(one_minus, 5.0f);
+    const float rim_spec  = std::pow(one_minus, 3.0f) * 0.22f;
+    const float tip_gleam = SmoothStepF(0.84f, 0.98f, r_norm) * 0.08f * one_minus;
+    const float spec_add  = fresnel * 0.16f + rim_spec + tip_gleam + std::min(chip_stress_glw, 0.12f);
+
     out.hit           = true;
     out.t_hit_m       = t_hit;
     out.radius_m      = r;
-    out.coverage      = coverage_sum;
+    out.coverage      = coverage;
     out.alpha         = alpha;
     out.reactive_mask = 1.0f;
-    out.premul_rgb[0] = (disk.blade_color_tint[0] + fresnel) * alpha;
-    out.premul_rgb[1] = (disk.blade_color_tint[1] + fresnel) * alpha;
-    out.premul_rgb[2] = (disk.blade_color_tint[2] + fresnel) * alpha;
+    out.premul_rgb[0] = (disk.blade_color_tint[0] + spec_add) * alpha;
+    out.premul_rgb[1] = (disk.blade_color_tint[1] + spec_add) * alpha;
+    out.premul_rgb[2] = (disk.blade_color_tint[2] + spec_add) * alpha;
     return out;
 }
 
@@ -404,33 +500,104 @@ OsdCellGrid FormatTelemetryOsdGrid(
         }
     }
 
-    // Fallback telemetry layout matching classic Betaflight OSD element positions
-    char line[64]{};
-    std::snprintf(line, sizeof(line), "LQ %u%% %ddBm  5.8G %.1fdB",
-                  static_cast<unsigned>(snap.elrs_lq_percent),
-                  static_cast<int>(snap.elrs_rssi_dbm),
-                  static_cast<double>(snap.rf.sinr_db));
-    WriteOsdString(grid, 1u, 1u, line);
+    // Authentic Betaflight OSD layout (adapts cleanly to 30x16 MAX7456 Analog and 53x20 MSP HD)
+    const char* link_str = "ANALOG";
+    if (mode == OverlayMode::HdZero36Slice) link_str = "HDZ";
+    else if (mode == OverlayMode::CleanOsd) link_str = "HD";
+    else if (mode == OverlayMode::Disabled) link_str = "OFF";
 
     const char* mode_str = "ACRO";
-    if (snap.flight_mode == 1u) mode_str = "LEVEL";
+    if (snap.flight_mode == 1u)      mode_str = "LEVEL";
     else if (snap.flight_mode == 2u) mode_str = "3D";
     else if (snap.flight_mode == 3u) mode_str = "TURTLE";
 
-    if (snap.rewind_active) {
-        WriteOsdString(grid, static_cast<uint8_t>(grid.rows / 2u), 8u, "<< F9 REWIND >>");
-    } else if (snap.crashed) {
-        WriteOsdString(grid, static_cast<uint8_t>(grid.rows / 2u), 9u, "CRASHED [X/R]");
-    } else if (!snap.armed) {
-        WriteOsdString(grid, static_cast<uint8_t>(grid.rows / 2u), 10u, "DISARMED");
+    const uint32_t cells = EstimateLipoCellCount(snap.vbat_ocv_v, snap.vbat_sag_v);
+    const float    v_cell = (cells > 0u) ? (snap.vbat_sag_v / static_cast<float>(cells)) : 0.0f;
+    const bool     low_batt = (cells > 0u && snap.vbat_sag_v > 0.5f && v_cell < 3.50f);
+    const double   gspd_kmh = std::hypot(snap.drone_vel_world_mps.x, snap.drone_vel_world_mps.y) * 3.6;
+
+    char buf[64]{};
+
+    // 1. Top row: LQ %, RSSI dBm, 5.8G SINR dB, active link mode (ANALOG / HDZ / HD)
+    if (grid.cols >= 44u) {
+        std::snprintf(buf, sizeof(buf), "LQ %3u%% %ddBm",
+                      static_cast<unsigned>(snap.elrs_lq_percent),
+                      static_cast<int>(snap.elrs_rssi_dbm));
+        WriteOsdString(grid, 1u, 1u, buf);
+
+        std::snprintf(buf, sizeof(buf), "5.8G %4.1fdB", static_cast<double>(snap.rf.sinr_db));
+        WriteOsdCentered(grid, 1u, buf);
+
+        WriteOsdRightAligned(grid, 1u, 1u, link_str);
+    } else {
+        // 30x16 MAX7456 Analog compact top-left/top-right cluster (zero truncation)
+        std::snprintf(buf, sizeof(buf), "LQ %u%% %ddBm",
+                      static_cast<unsigned>(snap.elrs_lq_percent),
+                      static_cast<int>(snap.elrs_rssi_dbm));
+        WriteOsdString(grid, 1u, 1u, buf);
+        WriteOsdRightAligned(grid, 1u, 1u, link_str);
+
+        std::snprintf(buf, sizeof(buf), "5.8G %.1fdB", static_cast<double>(snap.rf.sinr_db));
+        WriteOsdString(grid, 2u, 1u, buf);
     }
 
-    std::snprintf(line, sizeof(line), "%5.2fV %5.1fA %4.0fmAh",
-                  static_cast<double>(snap.vbat_sag_v),
-                  static_cast<double>(snap.ibat_a),
-                  static_cast<double>(snap.mah_drawn));
-    WriteOsdString(grid, static_cast<uint8_t>(grid.rows - 2u), 1u, line);
-    WriteOsdString(grid, static_cast<uint8_t>(grid.rows - 2u), static_cast<uint8_t>(grid.cols - 9u), mode_str);
+    // 2. Center: subtle Betaflight crosshair reticle (- + -) + flight status & LOW BATT warnings
+    const uint8_t mid_r = static_cast<uint8_t>(grid.rows / 2u);
+    WriteOsdCentered(grid, mid_r, "- + -");
+
+    const char* status_warn = nullptr;
+    if (snap.rewind_active) {
+        status_warn = "<< F9 REWIND >>";
+    } else if (snap.crashed) {
+        status_warn = "CRASHED [X/R]";
+    } else if (!snap.armed) {
+        status_warn = "DISARMED";
+    }
+
+    uint8_t next_warn_r = static_cast<uint8_t>(mid_r + 2u);
+    if (status_warn) {
+        WriteOsdCentered(grid, next_warn_r, status_warn);
+        ++next_warn_r;
+    }
+    if (low_batt && next_warn_r < static_cast<uint8_t>(grid.rows - 3u)) {
+        WriteOsdCentered(grid, next_warn_r, "LOW BATT");
+    }
+
+    // 3. Bottom row: pack V, avg per-cell V, filtered Amps, mAh, ground speed (km/h), flight mode
+    if (grid.cols >= 44u) {
+        const uint8_t bot_r = static_cast<uint8_t>(grid.rows - 2u);
+        std::snprintf(buf, sizeof(buf), "%5.2fV %.2fV/C %5.1fA %4.0fmAh",
+                      static_cast<double>(snap.vbat_sag_v),
+                      static_cast<double>(v_cell),
+                      static_cast<double>(snap.ibat_a),
+                      static_cast<double>(snap.mah_drawn));
+        WriteOsdString(grid, bot_r, 1u, buf);
+
+        std::snprintf(buf, sizeof(buf), "%3.0fkm/h", gspd_kmh);
+        WriteOsdString(grid, bot_r, static_cast<uint8_t>(grid.cols - 17u), buf);
+
+        WriteOsdRightAligned(grid, bot_r, 1u, mode_str);
+    } else {
+        // 30x16 MAX7456 Analog compact two-line footer (zero overlap)
+        const uint8_t row_hi = static_cast<uint8_t>(grid.rows - 3u);
+        const uint8_t row_lo = static_cast<uint8_t>(grid.rows - 2u);
+
+        std::snprintf(buf, sizeof(buf), "%.1fA %.0fmAh",
+                      static_cast<double>(snap.ibat_a),
+                      static_cast<double>(snap.mah_drawn));
+        WriteOsdString(grid, row_hi, 1u, buf);
+
+        std::snprintf(buf, sizeof(buf), "%.0fkm/h", gspd_kmh);
+        WriteOsdRightAligned(grid, row_hi, 1u, buf);
+
+        std::snprintf(buf, sizeof(buf), "%.2fV %.2fV/C",
+                      static_cast<double>(snap.vbat_sag_v),
+                      static_cast<double>(v_cell));
+        WriteOsdString(grid, row_lo, 1u, buf);
+
+        WriteOsdRightAligned(grid, row_lo, 1u, mode_str);
+    }
+
     return grid;
 }
 
@@ -514,7 +681,7 @@ constexpr Glyph5x7 GetGlyph5x7(char raw_c) noexcept {
     }
 }
 
-constexpr uint32_t kOsdTexW = static_cast<uint32_t>(fpv::shm::kOsdMaxCols) * 8u;  // 424
+constexpr uint32_t kOsdTexW = static_cast<uint32_t>(fpv::shm::kOsdMaxCols) * 8u;  // 432
 constexpr uint32_t kOsdTexH = static_cast<uint32_t>(fpv::shm::kOsdMaxRows) * 12u; // 240
 
 void RasterizeOsdGridIntoFixedTexture(const OsdCellGrid& grid, uint8_t* dst_rgba, uint32_t tex_w, uint32_t tex_h) noexcept {
@@ -528,7 +695,11 @@ void RasterizeOsdGridIntoFixedTexture(const OsdCellGrid& grid, uint8_t* dst_rgba
         return;
     }
 
-    auto set_px = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    // Center the active grid inside tex_w x tex_h so the center crosshair aligns cleanly with UV (0.5, 0.5)
+    const uint32_t pad_x = (tex_w - cols * cell_w) / 2u;
+    const uint32_t pad_y = (tex_h - rows * cell_h) / 2u;
+
+    auto set_px = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) noexcept {
         if (x < 0 || y < 0 || x >= static_cast<int>(tex_w) || y >= static_cast<int>(tex_h)) return;
         uint8_t* p = dst_rgba + (static_cast<size_t>(y) * tex_w + static_cast<size_t>(x)) * 4u;
         // Preserve bright white glyph pixels over dark outline pixels
@@ -537,31 +708,37 @@ void RasterizeOsdGridIntoFixedTexture(const OsdCellGrid& grid, uint8_t* dst_rgba
     };
 
     for (uint32_t row = 0; row < rows; ++row) {
+        const size_t row_off = static_cast<size_t>(row) * grid.cols;
+        const int base_y = static_cast<int>(pad_y + row * cell_h + (cell_h > 7u ? (cell_h - 7u) / 2u : 0u));
         for (uint32_t col = 0; col < cols; ++col) {
-            const uint16_t ch = grid.chars[static_cast<size_t>(row) * grid.cols + col];
+            const uint16_t ch = grid.chars[row_off + col];
             if (ch == 0u || ch == static_cast<uint16_t>(' ')) {
                 continue;
             }
             const Glyph5x7 g = GetGlyph5x7(static_cast<char>(ch & 0x7Fu));
-            const int x0 = static_cast<int>(col * cell_w + (cell_w > 5u ? (cell_w - 5u) / 2u : 0u));
-            const int y0 = static_cast<int>(row * cell_h + (cell_h > 7u ? (cell_h - 7u) / 2u : 0u));
+            const int x0 = static_cast<int>(pad_x + col * cell_w + (cell_w > 5u ? (cell_w - 5u) / 2u : 0u));
+            const int y0 = base_y;
 
-            // 1px dark outline pass for crisp contrast against bright sky
+            // 1px dark outline pass for crisp contrast against bright sky / snow
             for (int gy = 0; gy < 7; ++gy) {
+                const uint8_t bits = g.rows[gy];
+                if (bits == 0u) continue;
                 for (int gx = 0; gx < 5; ++gx) {
-                    if ((g.rows[gy] & (1u << (4 - gx))) == 0u) continue;
+                    if ((bits & (1u << (4 - gx))) == 0u) continue;
                     for (int oy = -1; oy <= 1; ++oy) {
                         for (int ox = -1; ox <= 1; ++ox) {
                             if (ox == 0 && oy == 0) continue;
-                            set_px(x0 + gx + ox, y0 + gy + oy, 8u, 8u, 8u, 220u);
+                            set_px(x0 + gx + ox, y0 + gy + oy, 8u, 8u, 8u, 224u);
                         }
                     }
                 }
             }
             // Bright white glyph foreground pass
             for (int gy = 0; gy < 7; ++gy) {
+                const uint8_t bits = g.rows[gy];
+                if (bits == 0u) continue;
                 for (int gx = 0; gx < 5; ++gx) {
-                    if ((g.rows[gy] & (1u << (4 - gx))) == 0u) continue;
+                    if ((bits & (1u << (4 - gx))) == 0u) continue;
                     set_px(x0 + gx, y0 + gy, 255u, 255u, 255u, 255u);
                 }
             }
@@ -692,42 +869,46 @@ struct VkDeviceDispatch {
 };
 
 struct OverlayFrameRes {
-    VkImage         swap_image      = VK_NULL_HANDLE;
-    VkImageView     swap_view       = VK_NULL_HANDLE;
-    VkFramebuffer   fb_pass1        = VK_NULL_HANDLE;
-    VkFramebuffer   fb_pass2        = VK_NULL_HANDLE;
-    VkCommandBuffer cmd             = VK_NULL_HANDLE;
-    VkFence         fence           = VK_NULL_HANDLE;
-    VkSemaphore     done_sem        = VK_NULL_HANDLE;
-    VkBuffer        ubo_buf         = VK_NULL_HANDLE;
-    VkDeviceMemory  ubo_mem         = VK_NULL_HANDLE;
-    void*           ubo_mapped      = nullptr;
-    VkBuffer        osd_stage_buf   = VK_NULL_HANDLE;
-    VkDeviceMemory  osd_stage_mem   = VK_NULL_HANDLE;
+    VkImage         swap_image       = VK_NULL_HANDLE;
+    VkImageView     swap_view        = VK_NULL_HANDLE;
+    VkFramebuffer   fb_pass1         = VK_NULL_HANDLE;
+    VkFramebuffer   fb_pass2         = VK_NULL_HANDLE;
+    VkCommandBuffer cmd              = VK_NULL_HANDLE;
+    VkFence         fence            = VK_NULL_HANDLE;
+    bool            fence_submitted  = false;
+    VkSemaphore     done_sem         = VK_NULL_HANDLE;
+    VkBuffer        ubo_buf          = VK_NULL_HANDLE;
+    VkDeviceMemory  ubo_mem          = VK_NULL_HANDLE;
+    void*           ubo_mapped       = nullptr;
+    VkBuffer        osd_stage_buf    = VK_NULL_HANDLE;
+    VkDeviceMemory  osd_stage_mem    = VK_NULL_HANDLE;
     void*           osd_stage_mapped = nullptr;
-    VkDescriptorSet desc_pass1      = VK_NULL_HANDLE;
+    VkDescriptorSet desc_pass1       = VK_NULL_HANDLE;
 };
 
 struct VulkanOverlayState {
-    VkInstance                           instance           = VK_NULL_HANDLE;
-    VkPhysicalDevice                     physical_device    = VK_NULL_HANDLE;
-    VkDevice                             device             = VK_NULL_HANDLE;
-    uint32_t                             gfx_queue_family   = 0u;
+    VkInstance                           instance               = VK_NULL_HANDLE;
+    VkPhysicalDevice                     physical_device        = VK_NULL_HANDLE;
+    VkDevice                             device                 = VK_NULL_HANDLE;
+    uint32_t                             gfx_queue_family       = 0u;
     VkPhysicalDeviceMemoryProperties     mem_props{};
-    bool                                 has_mem_props      = false;
+    bool                                 has_mem_props          = false;
 
     PFN_vkGetPhysicalDeviceMemoryProperties         GetPhysMemProps   = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties    GetPhysQueueProps = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR   GetPhysSurfCaps   = nullptr;
     VkDeviceDispatch                                fn{};
 
-    VkSwapchainKHR       swapchain          = VK_NULL_HANDLE;
-    VkFormat             format             = VK_FORMAT_UNDEFINED;
-    VkExtent2D           extent{0u, 0u};
-    bool                 can_transfer_src   = false;
-    bool                 resources_built    = false;
-    bool                 init_failed        = false;
-    bool                 osd_initialized    = false;
+    VkSwapchainKHR         swapchain              = VK_NULL_HANDLE;
+    VkFormat               format                 = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR        color_space            = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    SwapchainColorEncoding color_encoding         = SwapchainColorEncoding::UnormSrgbEncoded;
+    VkExtent2D             extent{0u, 0u};
+    bool                   can_transfer_src       = false;
+    bool                   resources_built        = false;
+    bool                   init_failed            = false;
+    bool                   osd_initialized        = false;
+    bool                   scene_copy_initialized = false;
 
     std::vector<uint32_t> spv_fullscreen_vert;
     std::vector<uint32_t> spv_rotor_frag;
@@ -737,6 +918,7 @@ struct VulkanOverlayState {
     VkCommandPool         cmd_pool          = VK_NULL_HANDLE;
     VkDescriptorPool      desc_pool         = VK_NULL_HANDLE;
     VkSampler             linear_sampler    = VK_NULL_HANDLE;
+    VkSampler             nearest_sampler   = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout dsl_pass1         = VK_NULL_HANDLE;
     VkPipelineLayout      pl_pass1          = VK_NULL_HANDLE;
@@ -774,10 +956,12 @@ std::vector<uint32_t> LoadSpirvWords(const std::string& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return {};
     const std::streamsize sz = f.tellg();
-    if (sz <= 0 || (sz % 4) != 0) return {};
+    if (sz < 20 || (sz % 4) != 0) return {};
     std::vector<uint32_t> words(static_cast<size_t>(sz / 4));
     f.seekg(0, std::ios::beg);
     if (!f.read(reinterpret_cast<char*>(words.data()), sz)) return {};
+    // Validate canonical SPIR-V magic word (0x07230203) so corrupt files never crash winevulkan.dll
+    if (words[0] != 0x07230203u) return {};
     return words;
 }
 
@@ -861,7 +1045,7 @@ void LoadDeviceDispatch(VkDevice dev) noexcept {
 void DestroySwapchainOverlayResourcesLocked() noexcept {
     VkDevice dev = g_ov.device;
     if (dev && g_ov.fn.complete()) {
-        if (g_ov.resources_built) {
+        if (g_ov.resources_built || !g_ov.frames.empty()) {
             (void)g_ov.fn.DeviceWaitIdle(dev);
         }
         for (OverlayFrameRes& fr : g_ov.frames) {
@@ -892,61 +1076,89 @@ void DestroySwapchainOverlayResourcesLocked() noexcept {
         if (g_ov.pl_pass2)        g_ov.fn.DestroyPipelineLayout(dev, g_ov.pl_pass2, nullptr);
         if (g_ov.dsl_pass2)       g_ov.fn.DestroyDescriptorSetLayout(dev, g_ov.dsl_pass2, nullptr);
         if (g_ov.linear_sampler)  g_ov.fn.DestroySampler(dev, g_ov.linear_sampler, nullptr);
+        if (g_ov.nearest_sampler) g_ov.fn.DestroySampler(dev, g_ov.nearest_sampler, nullptr);
         if (g_ov.desc_pool)       g_ov.fn.DestroyDescriptorPool(dev, g_ov.desc_pool, nullptr);
         if (g_ov.cmd_pool)        g_ov.fn.DestroyCommandPool(dev, g_ov.cmd_pool, nullptr);
     }
 
     g_ov.frames.clear();
-    g_ov.scene_copy_view = VK_NULL_HANDLE;
-    g_ov.scene_copy_img  = VK_NULL_HANDLE;
-    g_ov.scene_copy_mem  = VK_NULL_HANDLE;
-    g_ov.osd_view        = VK_NULL_HANDLE;
-    g_ov.osd_img         = VK_NULL_HANDLE;
-    g_ov.osd_mem         = VK_NULL_HANDLE;
-    g_ov.pipe_pass1      = VK_NULL_HANDLE;
-    g_ov.rp_pass1        = VK_NULL_HANDLE;
-    g_ov.pl_pass1        = VK_NULL_HANDLE;
-    g_ov.dsl_pass1       = VK_NULL_HANDLE;
-    g_ov.pipe_pass2      = VK_NULL_HANDLE;
-    g_ov.rp_pass2        = VK_NULL_HANDLE;
-    g_ov.pl_pass2        = VK_NULL_HANDLE;
-    g_ov.dsl_pass2       = VK_NULL_HANDLE;
-    g_ov.desc_pass2      = VK_NULL_HANDLE;
-    g_ov.linear_sampler  = VK_NULL_HANDLE;
-    g_ov.desc_pool       = VK_NULL_HANDLE;
-    g_ov.cmd_pool        = VK_NULL_HANDLE;
-    g_ov.resources_built = false;
-    g_ov.osd_initialized = false;
-    g_vk_stats.pipeline_ready = false;
+    g_ov.scene_copy_view        = VK_NULL_HANDLE;
+    g_ov.scene_copy_img         = VK_NULL_HANDLE;
+    g_ov.scene_copy_mem         = VK_NULL_HANDLE;
+    g_ov.osd_view               = VK_NULL_HANDLE;
+    g_ov.osd_img                = VK_NULL_HANDLE;
+    g_ov.osd_mem                = VK_NULL_HANDLE;
+    g_ov.pipe_pass1             = VK_NULL_HANDLE;
+    g_ov.rp_pass1               = VK_NULL_HANDLE;
+    g_ov.pl_pass1               = VK_NULL_HANDLE;
+    g_ov.dsl_pass1              = VK_NULL_HANDLE;
+    g_ov.pipe_pass2             = VK_NULL_HANDLE;
+    g_ov.rp_pass2               = VK_NULL_HANDLE;
+    g_ov.pl_pass2               = VK_NULL_HANDLE;
+    g_ov.dsl_pass2              = VK_NULL_HANDLE;
+    g_ov.desc_pass2             = VK_NULL_HANDLE;
+    g_ov.linear_sampler         = VK_NULL_HANDLE;
+    g_ov.nearest_sampler        = VK_NULL_HANDLE;
+    g_ov.desc_pool              = VK_NULL_HANDLE;
+    g_ov.cmd_pool               = VK_NULL_HANDLE;
+    g_ov.resources_built        = false;
+    g_ov.osd_initialized        = false;
+    g_ov.scene_copy_initialized = false;
+    g_vk_stats.pipeline_ready   = false;
 }
 
 bool CreateHostBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
                       VkBuffer& out_buf, VkDeviceMemory& out_mem, void*& out_map) noexcept {
+    out_buf = VK_NULL_HANDLE;
+    out_mem = VK_NULL_HANDLE;
+    out_map = nullptr;
+
     VkBufferCreateInfo bci{};
     bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size        = size;
     bci.usage       = usage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (g_ov.fn.CreateBuffer(g_ov.device, &bci, nullptr, &out_buf) != VK_SUCCESS) return false;
+    if (g_ov.fn.CreateBuffer(g_ov.device, &bci, nullptr, &out_buf) != VK_SUCCESS) {
+        out_buf = VK_NULL_HANDLE;
+        return false;
+    }
+
+    auto cleanup = [&]() noexcept {
+        if (out_map && out_mem) { g_ov.fn.UnmapMemory(g_ov.device, out_mem); out_map = nullptr; }
+        if (out_buf) { g_ov.fn.DestroyBuffer(g_ov.device, out_buf, nullptr); out_buf = VK_NULL_HANDLE; }
+        if (out_mem) { g_ov.fn.FreeMemory(g_ov.device, out_mem, nullptr); out_mem = VK_NULL_HANDLE; }
+    };
 
     VkMemoryRequirements req{};
     g_ov.fn.GetBufferMemoryRequirements(g_ov.device, out_buf, &req);
     const uint32_t mtype = FindMemoryType(
         req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mtype == UINT32_MAX) return false;
+    if (mtype == UINT32_MAX) { cleanup(); return false; }
 
     VkMemoryAllocateInfo mai{};
     mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize  = req.size;
     mai.memoryTypeIndex = mtype;
-    if (g_ov.fn.AllocateMemory(g_ov.device, &mai, nullptr, &out_mem) != VK_SUCCESS) return false;
-    if (g_ov.fn.BindBufferMemory(g_ov.device, out_buf, out_mem, 0) != VK_SUCCESS) return false;
-    if (g_ov.fn.MapMemory(g_ov.device, out_mem, 0, size, 0, &out_map) != VK_SUCCESS) return false;
+    if (g_ov.fn.AllocateMemory(g_ov.device, &mai, nullptr, &out_mem) != VK_SUCCESS) {
+        out_mem = VK_NULL_HANDLE;
+        cleanup();
+        return false;
+    }
+    if (g_ov.fn.BindBufferMemory(g_ov.device, out_buf, out_mem, 0) != VK_SUCCESS) { cleanup(); return false; }
+    if (g_ov.fn.MapMemory(g_ov.device, out_mem, 0, size, 0, &out_map) != VK_SUCCESS) {
+        out_map = nullptr;
+        cleanup();
+        return false;
+    }
     return true;
 }
 
 bool CreateDeviceImage2D(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
                          VkImage& out_img, VkDeviceMemory& out_mem, VkImageView& out_view) noexcept {
+    out_img  = VK_NULL_HANDLE;
+    out_mem  = VK_NULL_HANDLE;
+    out_view = VK_NULL_HANDLE;
+
     VkImageCreateInfo ici{};
     ici.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.imageType     = VK_IMAGE_TYPE_2D;
@@ -959,20 +1171,33 @@ bool CreateDeviceImage2D(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags
     ici.usage         = usage;
     ici.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (g_ov.fn.CreateImage(g_ov.device, &ici, nullptr, &out_img) != VK_SUCCESS) return false;
+    if (g_ov.fn.CreateImage(g_ov.device, &ici, nullptr, &out_img) != VK_SUCCESS) {
+        out_img = VK_NULL_HANDLE;
+        return false;
+    }
+
+    auto cleanup = [&]() noexcept {
+        if (out_view) { g_ov.fn.DestroyImageView(g_ov.device, out_view, nullptr); out_view = VK_NULL_HANDLE; }
+        if (out_img)  { g_ov.fn.DestroyImage(g_ov.device, out_img, nullptr); out_img = VK_NULL_HANDLE; }
+        if (out_mem)  { g_ov.fn.FreeMemory(g_ov.device, out_mem, nullptr); out_mem = VK_NULL_HANDLE; }
+    };
 
     VkMemoryRequirements req{};
     g_ov.fn.GetImageMemoryRequirements(g_ov.device, out_img, &req);
     uint32_t mtype = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mtype == UINT32_MAX) mtype = FindMemoryType(req.memoryTypeBits, 0u);
-    if (mtype == UINT32_MAX) return false;
+    if (mtype == UINT32_MAX) { cleanup(); return false; }
 
     VkMemoryAllocateInfo mai{};
     mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize  = req.size;
     mai.memoryTypeIndex = mtype;
-    if (g_ov.fn.AllocateMemory(g_ov.device, &mai, nullptr, &out_mem) != VK_SUCCESS) return false;
-    if (g_ov.fn.BindImageMemory(g_ov.device, out_img, out_mem, 0) != VK_SUCCESS) return false;
+    if (g_ov.fn.AllocateMemory(g_ov.device, &mai, nullptr, &out_mem) != VK_SUCCESS) {
+        out_mem = VK_NULL_HANDLE;
+        cleanup();
+        return false;
+    }
+    if (g_ov.fn.BindImageMemory(g_ov.device, out_img, out_mem, 0) != VK_SUCCESS) { cleanup(); return false; }
 
     VkImageViewCreateInfo ivci{};
     ivci.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -982,7 +1207,12 @@ bool CreateDeviceImage2D(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags
     ivci.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
     ivci.subresourceRange.levelCount     = 1u;
     ivci.subresourceRange.layerCount     = 1u;
-    return g_ov.fn.CreateImageView(g_ov.device, &ivci, nullptr, &out_view) == VK_SUCCESS;
+    if (g_ov.fn.CreateImageView(g_ov.device, &ivci, nullptr, &out_view) != VK_SUCCESS) {
+        out_view = VK_NULL_HANDLE;
+        cleanup();
+        return false;
+    }
+    return true;
 }
 
 bool BuildOverlayResourcesLocked() noexcept {
@@ -1071,6 +1301,14 @@ bool BuildOverlayResourcesLocked() noexcept {
         cleanup_shaders(); DestroySwapchainOverlayResourcesLocked(); g_ov.init_failed = true; return false;
     }
 
+    // Dedicated nearest-neighbor clamp sampler for razor-sharp MAX7456 / Betaflight bitmap OSD glyphs
+    VkSamplerCreateInfo nsci = sci;
+    nsci.magFilter = VK_FILTER_NEAREST;
+    nsci.minFilter = VK_FILTER_NEAREST;
+    if (g_ov.fn.CreateSampler(dev, &nsci, nullptr, &g_ov.nearest_sampler) != VK_SUCCESS) {
+        cleanup_shaders(); DestroySwapchainOverlayResourcesLocked(); g_ov.init_failed = true; return false;
+    }
+
     // 2. Scene copy image (for Pass 2 sampling) + OSD RGBA8 texture
     if (g_ov.can_transfer_src) {
         if (!CreateDeviceImage2D(g_ov.extent.width, g_ov.extent.height, g_ov.format,
@@ -1124,12 +1362,13 @@ bool BuildOverlayResourcesLocked() noexcept {
         sp.colorAttachmentCount = 1u;
         sp.pColorAttachments    = &cref;
 
+        // Cover graphics, compute (DLSS/post-FX), and transfer writes performed by RDR2 prior to Present
         VkSubpassDependency dep{};
         dep.srcSubpass    = VK_SUBPASS_EXTERNAL;
         dep.dstSubpass    = 0u;
-        dep.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.srcStageMask  = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         dep.dstStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
         VkRenderPassCreateInfo rpci{};
@@ -1249,13 +1488,20 @@ bool BuildOverlayResourcesLocked() noexcept {
         sp.colorAttachmentCount = 1u;
         sp.pColorAttachments    = &cref;
 
-        VkSubpassDependency dep{};
-        dep.srcSubpass    = VK_SUBPASS_EXTERNAL;
-        dep.dstSubpass    = 0u;
-        dep.srcStageMask  = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        dep.dstStageMask  = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dep.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        dep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkSubpassDependency deps[2]{};
+        deps[0].srcSubpass    = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass    = 0u;
+        deps[0].srcStageMask  = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        deps[0].dstStageMask  = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        deps[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        deps[1].srcSubpass    = 0u;
+        deps[1].dstSubpass    = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[1].dstStageMask  = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        deps[1].dstAccessMask = 0u;
 
         VkRenderPassCreateInfo rpci{};
         rpci.sType           = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -1263,8 +1509,8 @@ bool BuildOverlayResourcesLocked() noexcept {
         rpci.pAttachments    = &att;
         rpci.subpassCount    = 1u;
         rpci.pSubpasses      = &sp;
-        rpci.dependencyCount = 1u;
-        rpci.pDependencies   = &dep;
+        rpci.dependencyCount = 2u;
+        rpci.pDependencies   = deps;
         if (g_ov.fn.CreateRenderPass(dev, &rpci, nullptr, &g_ov.rp_pass2) != VK_SUCCESS) {
             cleanup_shaders(); DestroySwapchainOverlayResourcesLocked(); g_ov.init_failed = true; return false;
         }
@@ -1331,8 +1577,8 @@ bool BuildOverlayResourcesLocked() noexcept {
         }
 
         VkDescriptorImageInfo img_infos[2]{};
-        img_infos[0] = {g_ov.linear_sampler, g_ov.scene_copy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        img_infos[1] = {g_ov.linear_sampler, g_ov.osd_view,        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        img_infos[0] = {g_ov.linear_sampler,  g_ov.scene_copy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        img_infos[1] = {g_ov.nearest_sampler, g_ov.osd_view,        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet writes[2]{};
         for (uint32_t b = 0; b < 2u; ++b) {
             writes[b].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1395,8 +1641,10 @@ bool BuildOverlayResourcesLocked() noexcept {
             }
         }
 
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
-        VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
+        // Create fence unsignaled + fence_submitted=false so failed submits never deadlock future waits
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
+        VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0u};
+        fr.fence_submitted = false;
         if (g_ov.fn.CreateFence(dev, &fci, nullptr, &fr.fence) != VK_SUCCESS ||
             g_ov.fn.CreateSemaphore(dev, &smci, nullptr, &fr.done_sem) != VK_SUCCESS) {
             DestroySwapchainOverlayResourcesLocked(); g_ov.init_failed = true; return false;
@@ -1430,10 +1678,13 @@ bool BuildOverlayResourcesLocked() noexcept {
 
     g_ov.resources_built      = true;
     g_vk_stats.pipeline_ready = true;
-    char buf[192]{};
+    char buf[224]{};
     std::snprintf(buf, sizeof(buf),
-                  "Post-TAA Vulkan overlay pipelines READY (%ux%u, %u images, pass2_rf=%s).",
-                  g_ov.extent.width, g_ov.extent.height, img_count,
+                  "Post-TAA Vulkan overlay pipelines READY (%ux%u, fmt=%u, enc=%u, %u images, pass2_rf=%s).",
+                  g_ov.extent.width, g_ov.extent.height,
+                  static_cast<unsigned>(g_ov.format),
+                  static_cast<unsigned>(g_ov.color_encoding),
+                  img_count,
                   g_ov.pipe_pass2 ? "ON" : "OFF");
     LogVkOverlay(buf);
     return true;
@@ -1503,16 +1754,28 @@ void VKAPI_CALL Detour_vkDestroyDevice(
     VkDevice device,
     const VkAllocationCallbacks* pAllocator)
 {
+    PFN_vkDestroyDevice orig_destroy = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        orig_destroy = g_orig_vkDestroyDevice;
         if (g_ov.device == device) {
             DestroySwapchainOverlayResourcesLocked();
-            g_ov.device    = VK_NULL_HANDLE;
-            g_ov.swapchain = VK_NULL_HANDLE;
+            g_ov.device          = VK_NULL_HANDLE;
+            g_ov.physical_device = VK_NULL_HANDLE;
+            g_ov.has_mem_props   = false;
+            g_ov.fn              = {};
+            g_ov.swapchain       = VK_NULL_HANDLE;
+            g_ov.format          = VK_FORMAT_UNDEFINED;
+            g_ov.color_space     = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+            g_ov.color_encoding  = SwapchainColorEncoding::UnormSrgbEncoded;
+            g_ov.extent          = {0u, 0u};
+            g_ov.init_failed     = false;
             g_ov.swap_images.clear();
         }
     }
-    g_orig_vkDestroyDevice(device, pAllocator);
+    if (orig_destroy) {
+        orig_destroy(device, pAllocator);
+    }
 }
 
 VkResult VKAPI_CALL Detour_vkCreateSwapchainKHR(
@@ -1524,6 +1787,15 @@ VkResult VKAPI_CALL Detour_vkCreateSwapchainKHR(
     VkSwapchainCreateInfoKHR mod_ci{};
     const VkSwapchainCreateInfoKHR* use_ci = pCreateInfo;
     bool can_transfer_src = false;
+    PFN_vkCreateSwapchainKHR orig_create = nullptr;
+
+    {
+        std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        orig_create = g_orig_vkCreateSwapchainKHR;
+    }
+    if (!orig_create) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     if (pCreateInfo) {
         mod_ci = *pCreateInfo;
@@ -1547,16 +1819,19 @@ VkResult VKAPI_CALL Detour_vkCreateSwapchainKHR(
         use_ci = &mod_ci;
     }
 
-    const VkResult res = g_orig_vkCreateSwapchainKHR(device, use_ci, pAllocator, pSwapchain);
-    if (res == VK_SUCCESS && use_ci && pSwapchain) {
+    const VkResult res = orig_create(device, use_ci, pAllocator, pSwapchain);
+    if (res == VK_SUCCESS && use_ci && pSwapchain && *pSwapchain != VK_NULL_HANDLE) {
         std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        const VkDevice prev_device = g_ov.device;
         DestroySwapchainOverlayResourcesLocked();
-        g_ov.device           = device;
-        if (!g_ov.fn.complete()) {
+        g_ov.device = device;
+        if (device != prev_device || !g_ov.fn.complete()) {
             LoadDeviceDispatch(device);
         }
         g_ov.swapchain        = *pSwapchain;
         g_ov.format           = use_ci->imageFormat;
+        g_ov.color_space      = use_ci->imageColorSpace;
+        g_ov.color_encoding   = ClassifySwapchainColorEncoding(g_ov.format, g_ov.color_space);
         g_ov.extent           = use_ci->imageExtent;
         g_ov.can_transfer_src = can_transfer_src;
         g_ov.init_failed      = false;
@@ -1566,7 +1841,13 @@ VkResult VKAPI_CALL Detour_vkCreateSwapchainKHR(
             uint32_t img_count = 0u;
             if (g_ov.fn.GetSwapchainImagesKHR(device, *pSwapchain, &img_count, nullptr) == VK_SUCCESS && img_count > 0u) {
                 g_ov.swap_images.resize(img_count);
-                (void)g_ov.fn.GetSwapchainImagesKHR(device, *pSwapchain, &img_count, g_ov.swap_images.data());
+                const VkResult img_res = g_ov.fn.GetSwapchainImagesKHR(
+                    device, *pSwapchain, &img_count, g_ov.swap_images.data());
+                if (img_res == VK_SUCCESS || img_res == VK_INCOMPLETE) {
+                    g_ov.swap_images.resize(img_count);
+                } else {
+                    g_ov.swap_images.clear();
+                }
             }
         }
 
@@ -1583,21 +1864,34 @@ void VKAPI_CALL Detour_vkDestroySwapchainKHR(
     VkSwapchainKHR swapchain,
     const VkAllocationCallbacks* pAllocator)
 {
+    PFN_vkDestroySwapchainKHR orig_destroy = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        orig_destroy = g_orig_vkDestroySwapchainKHR;
         if (g_ov.swapchain == swapchain) {
             DestroySwapchainOverlayResourcesLocked();
             g_ov.swapchain = VK_NULL_HANDLE;
             g_ov.swap_images.clear();
         }
     }
-    g_orig_vkDestroySwapchainKHR(device, swapchain, pAllocator);
+    if (orig_destroy) {
+        orig_destroy(device, swapchain, pAllocator);
+    }
 }
 
 VkResult VKAPI_CALL Detour_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     // Runs post-TAA / post-DLSS directly on RDR2's Vulkan swapchain (NO sl.interposer.dll!)
-    if (!pPresentInfo || pPresentInfo->swapchainCount == 0u || !pPresentInfo->pSwapchains || !pPresentInfo->pImageIndices) {
-        return g_orig_vkQueuePresentKHR(queue, pPresentInfo);
+    PFN_vkQueuePresentKHR orig_present = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        orig_present = g_orig_vkQueuePresentKHR;
+    }
+    if (!orig_present) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!pPresentInfo || pPresentInfo->swapchainCount != 1u ||
+        !pPresentInfo->pSwapchains || !pPresentInfo->pImageIndices) {
+        return orig_present(queue, pPresentInfo);
     }
 
     VkPresentInfoKHR mod_present = *pPresentInfo;
@@ -1625,180 +1919,229 @@ VkResult VKAPI_CALL Detour_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoK
                 const uint32_t seed = ++g_vk_frame_seed;
 
                 const Rdr2RotorOverlayUbo ubo = BuildRotorOverlayUbo(
-                    snap, g_ov.extent.width, g_ov.extent.height);
-                const RfLinkPushConstantsGpu pc = BuildRfLinkPushConstants(snap, mode, seed);
-                const OsdCellGrid osd = FormatTelemetryOsdGrid(snap, mode);
+                    snap, g_ov.extent.width, g_ov.extent.height,
+                    0.0083f, 0.0010f, g_ov.color_encoding);
+                const RfLinkPushConstantsGpu pc = BuildRfLinkPushConstants(
+                    snap, mode, seed, g_ov.color_encoding);
+                const bool use_pass2 = (g_ov.pipe_pass2 != VK_NULL_HANDLE &&
+                                        fr.fb_pass2 != VK_NULL_HANDLE &&
+                                        g_ov.scene_copy_img != VK_NULL_HANDLE);
 
-                if (g_ov.fn.WaitForFences(g_ov.device, 1u, &fr.fence, VK_TRUE, 500000000ULL) == VK_SUCCESS) {
-                    (void)g_ov.fn.ResetFences(g_ov.device, 1u, &fr.fence);
+                bool frame_slot_ready = true;
+                if (fr.fence_submitted) {
+                    if (g_ov.fn.WaitForFences(g_ov.device, 1u, &fr.fence, VK_TRUE, 500000000ULL) == VK_SUCCESS &&
+                        g_ov.fn.ResetFences(g_ov.device, 1u, &fr.fence) == VK_SUCCESS) {
+                        fr.fence_submitted = false;
+                    } else {
+                        frame_slot_ready = false;
+                    }
+                }
 
+                if (frame_slot_ready) {
                     std::memcpy(fr.ubo_mapped, &ubo, sizeof(ubo));
-                    RasterizeOsdGridIntoFixedTexture(
-                        osd, static_cast<uint8_t*>(fr.osd_stage_mapped), kOsdTexW, kOsdTexH);
+                    if (use_pass2) {
+                        const OsdCellGrid osd = FormatTelemetryOsdGrid(snap, mode);
+                        RasterizeOsdGridIntoFixedTexture(
+                            osd, static_cast<uint8_t*>(fr.osd_stage_mapped), kOsdTexW, kOsdTexH);
+                    }
 
-                    (void)g_ov.fn.ResetCommandBuffer(fr.cmd, 0u);
-                    VkCommandBufferBeginInfo cbbi{};
-                    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    if (g_ov.fn.ResetCommandBuffer(fr.cmd, 0u) == VK_SUCCESS) {
+                        VkCommandBufferBeginInfo cbbi{};
+                        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-                    if (g_ov.fn.BeginCommandBuffer(fr.cmd, &cbbi) == VK_SUCCESS) {
-                        VkViewport vp{0.0f, 0.0f,
-                                      static_cast<float>(g_ov.extent.width),
-                                      static_cast<float>(g_ov.extent.height),
-                                      0.0f, 1.0f};
-                        VkRect2D sc{{0, 0}, g_ov.extent};
+                        if (g_ov.fn.BeginCommandBuffer(fr.cmd, &cbbi) == VK_SUCCESS) {
+                            VkViewport vp{0.0f, 0.0f,
+                                          static_cast<float>(g_ov.extent.width),
+                                          static_cast<float>(g_ov.extent.height),
+                                          0.0f, 1.0f};
+                            VkRect2D sc{{0, 0}, g_ov.extent};
 
-                        // Upload freshly rasterized OSD texture (424x240 RGBA8)
-                        VkImageMemoryBarrier osd_to_dst{};
-                        osd_to_dst.sType                       = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                        osd_to_dst.srcAccessMask               = g_ov.osd_initialized
+                            // Upload freshly rasterized OSD texture (432x240 RGBA8) only when Pass 2 runs
+                            if (use_pass2) {
+                                VkImageMemoryBarrier osd_to_dst{};
+                                osd_to_dst.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                                osd_to_dst.srcAccessMask       = g_ov.osd_initialized
                                                                      ? VkAccessFlags{VK_ACCESS_SHADER_READ_BIT}
                                                                      : VkAccessFlags{0u};
-                        osd_to_dst.dstAccessMask               = VK_ACCESS_TRANSFER_WRITE_BIT;
-                        osd_to_dst.oldLayout                   = g_ov.osd_initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-                        osd_to_dst.newLayout                   = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                        osd_to_dst.srcQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
-                        osd_to_dst.dstQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
-                        osd_to_dst.image                       = g_ov.osd_img;
-                        osd_to_dst.subresourceRange            = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-                        g_ov.fn.CmdPipelineBarrier(
-                            fr.cmd,
-                            g_ov.osd_initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &osd_to_dst);
+                                osd_to_dst.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+                                osd_to_dst.oldLayout           = g_ov.osd_initialized
+                                                                     ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                                     : VK_IMAGE_LAYOUT_UNDEFINED;
+                                osd_to_dst.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                                osd_to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                osd_to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                osd_to_dst.image               = g_ov.osd_img;
+                                osd_to_dst.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                                g_ov.fn.CmdPipelineBarrier(
+                                    fr.cmd,
+                                    g_ov.osd_initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                                                         : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &osd_to_dst);
 
-                        VkBufferImageCopy bic{};
-                        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-                        bic.imageExtent      = {kOsdTexW, kOsdTexH, 1u};
-                        g_ov.fn.CmdCopyBufferToImage(
-                            fr.cmd, fr.osd_stage_buf, g_ov.osd_img,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bic);
+                                VkBufferImageCopy bic{};
+                                bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+                                bic.imageExtent      = {kOsdTexW, kOsdTexH, 1u};
+                                g_ov.fn.CmdCopyBufferToImage(
+                                    fr.cmd, fr.osd_stage_buf, g_ov.osd_img,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bic);
 
-                        VkImageMemoryBarrier osd_to_read = osd_to_dst;
-                        osd_to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                        osd_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                        osd_to_read.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                        osd_to_read.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                        g_ov.fn.CmdPipelineBarrier(
-                            fr.cmd,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                            0u, 0u, nullptr, 0u, nullptr, 1u, &osd_to_read);
-                        g_ov.osd_initialized = true;
+                                VkImageMemoryBarrier osd_to_read = osd_to_dst;
+                                osd_to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                                osd_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                                osd_to_read.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                                osd_to_read.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                g_ov.fn.CmdPipelineBarrier(
+                                    fr.cmd,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                    0u, 0u, nullptr, 0u, nullptr, 1u, &osd_to_read);
+                            }
 
-                        // Pass 1: Post-TAA CMOS Rolling-Shutter Rotor Cone (z_near = 5 mm)
-                        VkRenderPassBeginInfo rp1{};
-                        rp1.sType       = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-                        rp1.renderPass  = g_ov.rp_pass1;
-                        rp1.framebuffer = fr.fb_pass1;
-                        rp1.renderArea  = sc;
-                        g_ov.fn.CmdBeginRenderPass(fr.cmd, &rp1, VK_SUBPASS_CONTENTS_INLINE);
-                        g_ov.fn.CmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.pipe_pass1);
-                        g_ov.fn.CmdSetViewport(fr.cmd, 0u, 1u, &vp);
-                        g_ov.fn.CmdSetScissor(fr.cmd, 0u, 1u, &sc);
-                        g_ov.fn.CmdBindDescriptorSets(
-                            fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.pl_pass1,
-                            0u, 1u, &fr.desc_pass1, 0u, nullptr);
-                        g_ov.fn.CmdDraw(fr.cmd, 3u, 1u, 0u, 0u);
-                        g_ov.fn.CmdEndRenderPass(fr.cmd);
-
-                        // Pass 2: 5.8 GHz Analog NTSC / HDZero 36-Slice RF Link + MAX7456/HD OSD
-                        if (g_ov.pipe_pass2 && fr.fb_pass2 && g_ov.scene_copy_img) {
-                            VkImageMemoryBarrier pre_copy[2]{};
-                            pre_copy[0].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                            pre_copy[0].srcAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                            pre_copy[0].dstAccessMask       = VK_ACCESS_TRANSFER_READ_BIT;
-                            pre_copy[0].oldLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                            pre_copy[0].newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                            pre_copy[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            pre_copy[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            pre_copy[0].image               = fr.swap_image;
-                            pre_copy[0].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-
-                            pre_copy[1].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                            pre_copy[1].srcAccessMask       = 0u;
-                            pre_copy[1].dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
-                            pre_copy[1].oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED;
-                            pre_copy[1].newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                            pre_copy[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            pre_copy[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            pre_copy[1].image               = g_ov.scene_copy_img;
-                            pre_copy[1].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-                            g_ov.fn.CmdPipelineBarrier(
-                                fr.cmd,
-                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                0u, 0u, nullptr, 0u, nullptr, 2u, pre_copy);
-
-                            VkImageCopy ic{};
-                            ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-                            ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-                            ic.extent         = {g_ov.extent.width, g_ov.extent.height, 1u};
-                            g_ov.fn.CmdCopyImage(
-                                fr.cmd,
-                                fr.swap_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                g_ov.scene_copy_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                1u, &ic);
-
-                            VkImageMemoryBarrier copy_to_read = pre_copy[1];
-                            copy_to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                            copy_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                            copy_to_read.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                            copy_to_read.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                            g_ov.fn.CmdPipelineBarrier(
-                                fr.cmd,
-                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                0u, 0u, nullptr, 0u, nullptr, 1u, &copy_to_read);
-
-                            VkRenderPassBeginInfo rp2{};
-                            rp2.sType       = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-                            rp2.renderPass  = g_ov.rp_pass2;
-                            rp2.framebuffer = fr.fb_pass2;
-                            rp2.renderArea  = sc;
-                            g_ov.fn.CmdBeginRenderPass(fr.cmd, &rp2, VK_SUBPASS_CONTENTS_INLINE);
-                            g_ov.fn.CmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.pipe_pass2);
+                            // Pass 1: Post-TAA CMOS Rolling-Shutter Rotor Cone (z_near = 5 mm)
+                            VkRenderPassBeginInfo rp1{};
+                            rp1.sType       = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                            rp1.renderPass  = g_ov.rp_pass1;
+                            rp1.framebuffer = fr.fb_pass1;
+                            rp1.renderArea  = sc;
+                            g_ov.fn.CmdBeginRenderPass(fr.cmd, &rp1, VK_SUBPASS_CONTENTS_INLINE);
+                            g_ov.fn.CmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.pipe_pass1);
                             g_ov.fn.CmdSetViewport(fr.cmd, 0u, 1u, &vp);
                             g_ov.fn.CmdSetScissor(fr.cmd, 0u, 1u, &sc);
                             g_ov.fn.CmdBindDescriptorSets(
-                                fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.pl_pass2,
-                                0u, 1u, &g_ov.desc_pass2, 0u, nullptr);
-                            g_ov.fn.CmdPushConstants(
-                                fr.cmd, g_ov.pl_pass2, VK_SHADER_STAGE_FRAGMENT_BIT,
-                                0u, static_cast<uint32_t>(sizeof(pc)), &pc);
+                                fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.pl_pass1,
+                                0u, 1u, &fr.desc_pass1, 0u, nullptr);
                             g_ov.fn.CmdDraw(fr.cmd, 3u, 1u, 0u, 0u);
                             g_ov.fn.CmdEndRenderPass(fr.cmd);
-                        } else {
-                            // Transition swapchain image cleanly back to PRESENT_SRC_KHR when Pass 2 unavailable
-                            VkImageMemoryBarrier back_to_present{};
-                            back_to_present.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                            back_to_present.srcAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                            back_to_present.dstAccessMask       = 0u;
-                            back_to_present.oldLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                            back_to_present.newLayout           = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-                            back_to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            back_to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            back_to_present.image               = fr.swap_image;
-                            back_to_present.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-                            g_ov.fn.CmdPipelineBarrier(
-                                fr.cmd,
-                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                0u, 0u, nullptr, 0u, nullptr, 1u, &back_to_present);
-                        }
 
-                        if (g_ov.fn.EndCommandBuffer(fr.cmd) == VK_SUCCESS) {
-                            std::vector<VkPipelineStageFlags> wait_stages(
-                                pPresentInfo->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-                            VkSubmitInfo si{};
-                            si.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                            si.waitSemaphoreCount   = pPresentInfo->waitSemaphoreCount;
-                            si.pWaitSemaphores      = pPresentInfo->pWaitSemaphores;
-                            si.pWaitDstStageMask    = wait_stages.empty() ? nullptr : wait_stages.data();
-                            si.commandBufferCount   = 1u;
-                            si.pCommandBuffers      = &fr.cmd;
-                            si.signalSemaphoreCount = 1u;
-                            si.pSignalSemaphores    = &fr.done_sem;
+                            // Pass 2: 5.8 GHz Analog NTSC / HDZero 36-Slice RF Link + MAX7456/HD OSD
+                            if (use_pass2) {
+                                VkImageMemoryBarrier pre_copy[2]{};
+                                pre_copy[0].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                                pre_copy[0].srcAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                                pre_copy[0].dstAccessMask       = VK_ACCESS_TRANSFER_READ_BIT;
+                                pre_copy[0].oldLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                pre_copy[0].newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                                pre_copy[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                pre_copy[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                pre_copy[0].image               = fr.swap_image;
+                                pre_copy[0].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
 
-                            if (g_ov.fn.QueueSubmit(queue, 1u, &si, fr.fence) == VK_SUCCESS) {
-                                wait_sem  = fr.done_sem;
-                                submitted = true;
-                                g_vk_stats.overlay_draws++;
+                                pre_copy[1].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                                pre_copy[1].srcAccessMask       = g_ov.scene_copy_initialized
+                                                                      ? VkAccessFlags{VK_ACCESS_SHADER_READ_BIT}
+                                                                      : VkAccessFlags{0u};
+                                pre_copy[1].dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+                                pre_copy[1].oldLayout           = g_ov.scene_copy_initialized
+                                                                      ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                                      : VK_IMAGE_LAYOUT_UNDEFINED;
+                                pre_copy[1].newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                                pre_copy[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                pre_copy[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                pre_copy[1].image               = g_ov.scene_copy_img;
+                                pre_copy[1].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+
+                                const VkPipelineStageFlags pre_copy_src_stage =
+                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    (g_ov.scene_copy_initialized ? VkPipelineStageFlags{VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT}
+                                                                 : VkPipelineStageFlags{0u});
+                                g_ov.fn.CmdPipelineBarrier(
+                                    fr.cmd,
+                                    pre_copy_src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    0u, 0u, nullptr, 0u, nullptr, 2u, pre_copy);
+
+                                VkImageCopy ic{};
+                                ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+                                ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+                                ic.extent         = {g_ov.extent.width, g_ov.extent.height, 1u};
+                                g_ov.fn.CmdCopyImage(
+                                    fr.cmd,
+                                    fr.swap_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    g_ov.scene_copy_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    1u, &ic);
+
+                                VkImageMemoryBarrier copy_to_read = pre_copy[1];
+                                copy_to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                                copy_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                                copy_to_read.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                                copy_to_read.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                g_ov.fn.CmdPipelineBarrier(
+                                    fr.cmd,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                    0u, 0u, nullptr, 0u, nullptr, 1u, &copy_to_read);
+
+                                VkRenderPassBeginInfo rp2{};
+                                rp2.sType       = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                                rp2.renderPass  = g_ov.rp_pass2;
+                                rp2.framebuffer = fr.fb_pass2;
+                                rp2.renderArea  = sc;
+                                g_ov.fn.CmdBeginRenderPass(fr.cmd, &rp2, VK_SUBPASS_CONTENTS_INLINE);
+                                g_ov.fn.CmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.pipe_pass2);
+                                g_ov.fn.CmdSetViewport(fr.cmd, 0u, 1u, &vp);
+                                g_ov.fn.CmdSetScissor(fr.cmd, 0u, 1u, &sc);
+                                g_ov.fn.CmdBindDescriptorSets(
+                                    fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.pl_pass2,
+                                    0u, 1u, &g_ov.desc_pass2, 0u, nullptr);
+                                g_ov.fn.CmdPushConstants(
+                                    fr.cmd, g_ov.pl_pass2, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                    0u, static_cast<uint32_t>(sizeof(pc)), &pc);
+                                g_ov.fn.CmdDraw(fr.cmd, 3u, 1u, 0u, 0u);
+                                g_ov.fn.CmdEndRenderPass(fr.cmd);
+                            } else {
+                                // Transition swapchain image cleanly back to PRESENT_SRC_KHR when Pass 2 unavailable
+                                VkImageMemoryBarrier back_to_present{};
+                                back_to_present.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                                back_to_present.srcAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                                back_to_present.dstAccessMask       = 0u;
+                                back_to_present.oldLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                back_to_present.newLayout           = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                                back_to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                back_to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                back_to_present.image               = fr.swap_image;
+                                back_to_present.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                                g_ov.fn.CmdPipelineBarrier(
+                                    fr.cmd,
+                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                    0u, 0u, nullptr, 0u, nullptr, 1u, &back_to_present);
+                            }
+
+                            if (g_ov.fn.EndCommandBuffer(fr.cmd) == VK_SUCCESS) {
+                                // Stack-allocated wait stage array avoids per-frame heap allocation at 144 Hz
+                                VkPipelineStageFlags wait_stages_stack[16];
+                                std::vector<VkPipelineStageFlags> wait_stages_heap;
+                                const VkPipelineStageFlags* wait_stages_ptr = nullptr;
+                                if (pPresentInfo->waitSemaphoreCount > 0u) {
+                                    if (pPresentInfo->waitSemaphoreCount <= 16u) {
+                                        for (uint32_t w = 0; w < pPresentInfo->waitSemaphoreCount; ++w) {
+                                            wait_stages_stack[w] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                                        }
+                                        wait_stages_ptr = wait_stages_stack;
+                                    } else {
+                                        wait_stages_heap.assign(
+                                            pPresentInfo->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                                        wait_stages_ptr = wait_stages_heap.data();
+                                    }
+                                }
+
+                                VkSubmitInfo si{};
+                                si.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                                si.waitSemaphoreCount   = pPresentInfo->waitSemaphoreCount;
+                                si.pWaitSemaphores      = pPresentInfo->pWaitSemaphores;
+                                si.pWaitDstStageMask    = wait_stages_ptr;
+                                si.commandBufferCount   = 1u;
+                                si.pCommandBuffers      = &fr.cmd;
+                                si.signalSemaphoreCount = 1u;
+                                si.pSignalSemaphores    = &fr.done_sem;
+
+                                if (g_ov.fn.QueueSubmit(queue, 1u, &si, fr.fence) == VK_SUCCESS) {
+                                    fr.fence_submitted = true;
+                                    if (use_pass2) {
+                                        g_ov.osd_initialized        = true;
+                                        g_ov.scene_copy_initialized = true;
+                                    }
+                                    wait_sem  = fr.done_sem;
+                                    submitted = true;
+                                    g_vk_stats.overlay_draws++;
+                                }
                             }
                         }
                     }
@@ -1810,36 +2153,49 @@ VkResult VKAPI_CALL Detour_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoK
     if (submitted) {
         mod_present.waitSemaphoreCount = 1u;
         mod_present.pWaitSemaphores    = &wait_sem;
-        return g_orig_vkQueuePresentKHR(queue, &mod_present);
+        return orig_present(queue, &mod_present);
     }
-    return g_orig_vkQueuePresentKHR(queue, pPresentInfo);
+    return orig_present(queue, pPresentInfo);
 }
 
 PFN_vkVoidFunction VKAPI_CALL Detour_vkGetDeviceProcAddr(VkDevice device, const char* pName) {
-    PFN_vkVoidFunction fn = g_orig_vkGetDeviceProcAddr(device, pName);
+    PFN_vkGetDeviceProcAddr orig_gdpa = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        orig_gdpa = g_orig_vkGetDeviceProcAddr;
+    }
+    if (!orig_gdpa) return nullptr;
+    PFN_vkVoidFunction fn = orig_gdpa(device, pName);
     if (!fn || !pName) return fn;
 
-    if (std::strcmp(pName, "vkQueuePresentKHR") == 0) {
-        if (!g_orig_vkQueuePresentKHR) g_orig_vkQueuePresentKHR = reinterpret_cast<PFN_vkQueuePresentKHR>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkQueuePresentKHR);
-    }
-    if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0) {
-        if (!g_orig_vkCreateSwapchainKHR) g_orig_vkCreateSwapchainKHR = reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkCreateSwapchainKHR);
-    }
-    if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) {
-        if (!g_orig_vkDestroySwapchainKHR) g_orig_vkDestroySwapchainKHR = reinterpret_cast<PFN_vkDestroySwapchainKHR>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkDestroySwapchainKHR);
-    }
-    if (std::strcmp(pName, "vkDestroyDevice") == 0) {
-        if (!g_orig_vkDestroyDevice) g_orig_vkDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkDestroyDevice);
-    }
+    auto intercept = [&](const char* target_name, auto& orig_slot, PFN_vkVoidFunction detour_fn) -> PFN_vkVoidFunction {
+        if (std::strcmp(pName, target_name) != 0) return nullptr;
+        std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        if (!orig_slot && fn != detour_fn) {
+            orig_slot = reinterpret_cast<std::remove_reference_t<decltype(orig_slot)>>(fn);
+        }
+        return detour_fn;
+    };
+
+    if (auto r = intercept("vkQueuePresentKHR", g_orig_vkQueuePresentKHR,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkQueuePresentKHR))) return r;
+    if (auto r = intercept("vkCreateSwapchainKHR", g_orig_vkCreateSwapchainKHR,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkCreateSwapchainKHR))) return r;
+    if (auto r = intercept("vkDestroySwapchainKHR", g_orig_vkDestroySwapchainKHR,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkDestroySwapchainKHR))) return r;
+    if (auto r = intercept("vkDestroyDevice", g_orig_vkDestroyDevice,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkDestroyDevice))) return r;
     return fn;
 }
 
 PFN_vkVoidFunction VKAPI_CALL Detour_vkGetInstanceProcAddr(VkInstance instance, const char* pName) {
-    PFN_vkVoidFunction fn = g_orig_vkGetInstanceProcAddr(instance, pName);
+    PFN_vkGetInstanceProcAddr orig_gipa = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        orig_gipa = g_orig_vkGetInstanceProcAddr;
+    }
+    if (!orig_gipa) return nullptr;
+    PFN_vkVoidFunction fn = orig_gipa(instance, pName);
     if (!fn || !pName) return fn;
 
     if (instance && !g_ov.instance) {
@@ -1847,42 +2203,37 @@ PFN_vkVoidFunction VKAPI_CALL Detour_vkGetInstanceProcAddr(VkInstance instance, 
         if (!g_ov.instance) {
             g_ov.instance = instance;
             g_ov.GetPhysMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
-                g_orig_vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties"));
+                orig_gipa(instance, "vkGetPhysicalDeviceMemoryProperties"));
             g_ov.GetPhysQueueProps = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
-                g_orig_vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+                orig_gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
             g_ov.GetPhysSurfCaps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
-                g_orig_vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+                orig_gipa(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
         }
     }
 
-    if (std::strcmp(pName, "vkCreateInstance") == 0) {
-        if (!g_orig_vkCreateInstance) g_orig_vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkCreateInstance);
-    }
-    if (std::strcmp(pName, "vkCreateDevice") == 0) {
-        if (!g_orig_vkCreateDevice) g_orig_vkCreateDevice = reinterpret_cast<PFN_vkCreateDevice>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkCreateDevice);
-    }
-    if (std::strcmp(pName, "vkDestroyDevice") == 0) {
-        if (!g_orig_vkDestroyDevice) g_orig_vkDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkDestroyDevice);
-    }
-    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
-        if (!g_orig_vkGetDeviceProcAddr) g_orig_vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkGetDeviceProcAddr);
-    }
-    if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0) {
-        if (!g_orig_vkCreateSwapchainKHR) g_orig_vkCreateSwapchainKHR = reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkCreateSwapchainKHR);
-    }
-    if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) {
-        if (!g_orig_vkDestroySwapchainKHR) g_orig_vkDestroySwapchainKHR = reinterpret_cast<PFN_vkDestroySwapchainKHR>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkDestroySwapchainKHR);
-    }
-    if (std::strcmp(pName, "vkQueuePresentKHR") == 0) {
-        if (!g_orig_vkQueuePresentKHR) g_orig_vkQueuePresentKHR = reinterpret_cast<PFN_vkQueuePresentKHR>(fn);
-        return reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkQueuePresentKHR);
-    }
+    auto intercept = [&](const char* target_name, auto& orig_slot, PFN_vkVoidFunction detour_fn) -> PFN_vkVoidFunction {
+        if (std::strcmp(pName, target_name) != 0) return nullptr;
+        std::lock_guard<std::mutex> lock(g_vk_hook_mutex);
+        if (!orig_slot && fn != detour_fn) {
+            orig_slot = reinterpret_cast<std::remove_reference_t<decltype(orig_slot)>>(fn);
+        }
+        return detour_fn;
+    };
+
+    if (auto r = intercept("vkCreateInstance", g_orig_vkCreateInstance,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkCreateInstance))) return r;
+    if (auto r = intercept("vkCreateDevice", g_orig_vkCreateDevice,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkCreateDevice))) return r;
+    if (auto r = intercept("vkDestroyDevice", g_orig_vkDestroyDevice,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkDestroyDevice))) return r;
+    if (auto r = intercept("vkGetDeviceProcAddr", g_orig_vkGetDeviceProcAddr,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkGetDeviceProcAddr))) return r;
+    if (auto r = intercept("vkCreateSwapchainKHR", g_orig_vkCreateSwapchainKHR,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkCreateSwapchainKHR))) return r;
+    if (auto r = intercept("vkDestroySwapchainKHR", g_orig_vkDestroySwapchainKHR,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkDestroySwapchainKHR))) return r;
+    if (auto r = intercept("vkQueuePresentKHR", g_orig_vkQueuePresentKHR,
+                           reinterpret_cast<PFN_vkVoidFunction>(&Detour_vkQueuePresentKHR))) return r;
     return fn;
 }
 #endif // _WIN32 && MINHOOK && VULKAN

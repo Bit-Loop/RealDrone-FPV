@@ -24,6 +24,7 @@
 #include "hosts/rdr2_rage/rdr2_world_streamer.h"
 #include "hosts/rdr2_rage/wine_shm_client.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -107,6 +108,7 @@ public:
     float                  rain_level = 0.4f;
     float                  snow_level = 0.0f;
     bool                   probes_return_hit = true;
+    bool                   force_probes_pending = false;
 
     std::vector<CallRecord> log;
 
@@ -135,6 +137,10 @@ public:
     fpv::rdr2::ShapeTestResult GetShapeTestResult(fpv::rdr2::RageHandle handle) override {
         log.push_back({fpv::rdr2::hashes::GET_SHAPE_TEST_RESULT, 0, 0, 0, handle});
         fpv::rdr2::ShapeTestResult r{};
+        if (force_probes_pending) {
+            r.status = 1; // Pending indefinitely (simulates RAGE dropping async handle across map jump)
+            return r;
+        }
         r.status         = 2; // Ready
         r.hit            = probes_return_hit;
         r.end_coords     = fpv::rdr2::RageVector3{1212.5f, -840.2f, 54.0f};
@@ -372,8 +378,10 @@ void TestRdr2DualFocusAndCapsuleFan() {
     CHECK(DetectRdr2GraphicsApiFromXml("<video><API>kSettingAPI_DX12</API></video>")   == Rdr2GraphicsApi::Dx12);
     CHECK(DetectRdr2GraphicsApiFromXml("<video></video>")                               == Rdr2GraphicsApi::Unknown);
 
-    // 2. Capsule velocity-fan math (hover vs fast flight)
+    // 2. Capsule velocity-fan math (hover vs fast flight) + tuned near-clip separation
     StreamerConfig cfg{};
+    CHECK_NEAR(cfg.fpv_near_clip_m, 0.12f, 1e-5f);
+    CHECK_NEAR(kRotorNearClipMeters, 0.005f, 1e-6f);
     const auto hover_rays = BuildVelocityFanProbes(
         fpv::Vec3d{100.0, 200.0, 30.0},
         fpv::Vec3d{0.1, 0.0, 0.0},
@@ -385,7 +393,8 @@ void TestRdr2DualFocusAndCapsuleFan() {
     // Hover range clamps to min_probe_range_m (6.0 m)
     const float hover_len = (hover_rays[0].end_world_m - fpv::Vec3f{100.0f, 200.0f, 30.0f}).length();
     CHECK_NEAR(hover_len, cfg.min_probe_range_m, 1e-3f);
-    // Ground-effect ray points strictly downward (-Z)
+    // Ground-effect ray starts 1 capsule-radius above CoM (avoids initial-overlap at low AGL) and points strictly -Z
+    CHECK(hover_rays[7].start_world_m.z > 30.0f);
     const fpv::Vec3f gdir = (hover_rays[7].end_world_m - hover_rays[7].start_world_m).normalized();
     CHECK_NEAR(gdir.z, -1.0f, 1e-4f);
 
@@ -402,7 +411,7 @@ void TestRdr2DualFocusAndCapsuleFan() {
     const float fast_len = (fast_rays[0].end_world_m - fpv::Vec3f{0.0f, 0.0f, 50.0f}).length();
     CHECK_NEAR(fast_len, 30.0f, 1e-3f);
 
-    // Hit-patch triangle orientation check
+    // Hit-patch triangle orientation check (both ground +Z normal AND vertical wall +X normal)
     fpv::shm::ShmCollisionTriangle t0{}, t1{};
     BuildHitPatchTriangles(
         fpv::Vec3f{10.0f, 20.0f, 5.0f},
@@ -415,6 +424,19 @@ void TestRdr2DualFocusAndCapsuleFan() {
     CHECK_NEAR(n0.z, 1.0f, 1e-4f);
     CHECK_NEAR(n1.z, 1.0f, 1e-4f);
     CHECK(t0.itu_mat_id == static_cast<uint8_t>(fpv::gpu::ItuMaterialId::MediumDryGround));
+
+    fpv::shm::ShmCollisionTriangle w0{}, w1{};
+    BuildHitPatchTriangles(
+        fpv::Vec3f{25.0f, -12.0f, 8.0f},
+        fpv::Vec3f{1.0f, 0.0f, 0.0f},
+        0.4f,
+        fpv::gpu::ItuMaterialId::Concrete,
+        w0, w1);
+    const fpv::Vec3f wn0 = (w0.v1 - w0.v0).cross(w0.v2 - w0.v0).normalized();
+    const fpv::Vec3f wn1 = (w1.v1 - w1.v0).cross(w1.v2 - w1.v0).normalized();
+    CHECK_NEAR(wn0.x, 1.0f, 1e-4f);
+    CHECK_NEAR(wn1.x, 1.0f, 1e-4f);
+    CHECK(w0.itu_mat_id == static_cast<uint8_t>(fpv::gpu::ItuMaterialId::Concrete));
 
     // 3. Dual-focus state machine + guaranteed CLEAR_FOCUS on normal EndFlight() recall
     MockRageBackend mock;
@@ -444,6 +466,15 @@ void TestRdr2DualFocusAndCapsuleFan() {
         CHECK(mock.CountCalls(hashes::SET_FOCUS_POS_AND_VEL) == 3u);
         CHECK(mock.CountCalls(hashes::START_SHAPE_TEST_CAPSULE) == 16u);
         CHECK(streamer.Stats().hits_collected == 8u);
+
+        // Stale pending probes (status == 1 forever) must expire cleanly after 8 ticks and never stall dispatch
+        mock.force_probes_pending = true;
+        const size_t before_stale = mock.CountCalls(hashes::START_SHAPE_TEST_CAPSULE);
+        for (int t = 0; t < 12; ++t) {
+            streamer.TickStreaming(snap, nullptr, 3000000ULL + static_cast<uint64_t>(t) * 1000000ULL, 2560u, 1440u);
+        }
+        CHECK(mock.CountCalls(hashes::START_SHAPE_TEST_CAPSULE) >= before_stale + 16u);
+        mock.force_probes_pending = false;
 
         // Normal recall -> guaranteed CLEAR_FOCUS + SET_FOCUS_ENTITY + ped unfreeze
         streamer.EndFlight();
@@ -766,6 +797,409 @@ void TestRotorConeMathAndShaderCompilation() {
     }
 }
 
+// =============================================================================
+// Test 6: Exhaustive 16-Pose QuatToRageCamEulerDeg Basis Reconstruction
+// =============================================================================
+void TestQuatToRageCamEuler12Poses() {
+    using namespace fpv::rdr2;
+
+    auto quat_axis_angle = [](const fpv::Vec3d& axis, double deg) -> fpv::Quatd {
+        const fpv::Vec3d a = axis.normalized();
+        const double half = 0.5 * deg * (fpv::kPi / 180.0);
+        const double s    = std::sin(half);
+        return fpv::Quatd{std::cos(half), a.x * s, a.y * s, a.z * s}.normalized();
+    };
+
+    // Reconstruct RAGE SET_CAM_ROT(cam, pitch, roll, yaw, rotOrder=2) = Rz(yaw) * Rx(pitch) * Ry(roll)
+    auto reconstruct_rage_basis = [](const fpv::Vec3f& euler_deg,
+                                     fpv::Vec3d& out_right,
+                                     fpv::Vec3d& out_fwd,
+                                     fpv::Vec3d& out_up) {
+        const double p = static_cast<double>(euler_deg.x) * (fpv::kPi / 180.0);
+        const double r = static_cast<double>(euler_deg.y) * (fpv::kPi / 180.0);
+        const double y = static_cast<double>(euler_deg.z) * (fpv::kPi / 180.0);
+        const double cp = std::cos(p), sp = std::sin(p);
+        const double cr = std::cos(r), sr = std::sin(r);
+        const double cy = std::cos(y), sy = std::sin(y);
+
+        out_right = fpv::Vec3d{
+            cy * cr - sy * sp * sr,
+            sy * cr + cy * sp * sr,
+            -cp * sr
+        };
+        out_fwd = fpv::Vec3d{
+            -sy * cp,
+             cy * cp,
+             sp
+        };
+        out_up = fpv::Vec3d{
+            cy * sr + sy * sp * cr,
+            sy * sr - cy * sp * cr,
+            cp * cr
+        };
+    };
+
+    struct PoseCase {
+        const char* name;
+        fpv::Quatd  q;
+    };
+
+    const fpv::Vec3d X{1.0, 0.0, 0.0}; // Body forward (roll axis)
+    const fpv::Vec3d Y{0.0, 1.0, 0.0}; // Body left    (pitch axis: -Y = nose up)
+    const fpv::Vec3d Z{0.0, 0.0, 1.0}; // Body up      (yaw axis)
+
+    const PoseCase poses[] = {
+        {"Level_Identity_East",      fpv::Quatd::Identity()},
+        {"Yaw_+90_North",            quat_axis_angle(Z,  90.0)},
+        {"Yaw_-90_South",            quat_axis_angle(Z, -90.0)},
+        {"Yaw_+180_West",            quat_axis_angle(Z, 180.0)},
+        {"Yaw_-180_West",            quat_axis_angle(Z, -180.0)},
+        {"Pitch_+45_NoseUp",         quat_axis_angle(Y, -45.0)},
+        {"Pitch_-45_NoseDown",       quat_axis_angle(Y,  45.0)},
+        {"Pitch_+89_NearVerticalUp", quat_axis_angle(Y, -89.0)},
+        {"Pitch_-89_NearVerticalDn", quat_axis_angle(Y,  89.0)},
+        {"Roll_+45_RightBank",       quat_axis_angle(X,  45.0)},
+        {"Roll_-45_LeftBank",        quat_axis_angle(X, -45.0)},
+        {"Roll_+180_Inverted3D",     quat_axis_angle(X, 180.0)},
+        {"Roll_-180_Inverted3D",     quat_axis_angle(X, -180.0)},
+        {"KnifeEdge_+90_Right",      quat_axis_angle(X,  90.0)},
+        {"KnifeEdge_-90_Left",       quat_axis_angle(X, -90.0)},
+        {"Inverted3D_YawPitchRoll",  quat_axis_angle(Z, 135.0) * quat_axis_angle(Y, 30.0) * quat_axis_angle(X, 180.0)},
+        {"GimbalPole_+90_NoseUp",    quat_axis_angle(Z,  37.0) * quat_axis_angle(Y, -90.0)},
+        {"GimbalPole_-90_NoseDown",  quat_axis_angle(Z, -123.0) * quat_axis_angle(Y,  90.0)},
+    };
+
+    for (const PoseCase& tc : poses) {
+        const fpv::Vec3f euler = QuatToRageCamEulerDeg(tc.q);
+        CHECK(std::isfinite(euler.x) && std::isfinite(euler.y) && std::isfinite(euler.z));
+
+        const fpv::Vec3d exp_fwd   = tc.q.rotate(fpv::Vec3d{1.0, 0.0, 0.0}).normalized();
+        const fpv::Vec3d exp_up    = tc.q.rotate(fpv::Vec3d{0.0, 0.0, 1.0}).normalized();
+        const fpv::Vec3d exp_right = tc.q.rotate(fpv::Vec3d{0.0, -1.0, 0.0}).normalized();
+
+        fpv::Vec3d rec_right{}, rec_fwd{}, rec_up{};
+        reconstruct_rage_basis(euler, rec_right, rec_fwd, rec_up);
+
+        const double dot_r = exp_right.dot(rec_right);
+        const double dot_f = exp_fwd.dot(rec_fwd);
+        const double dot_u = exp_up.dot(rec_up);
+        if (dot_r < 0.99999 || dot_f < 0.99999 || dot_u < 0.99999) {
+            std::fprintf(stderr,
+                         "[FAIL] QuatToRageCamEulerDeg pose '%s' euler=(%.3f, %.3f, %.3f) dots=(%.6f, %.6f, %.6f)\n",
+                         tc.name, euler.x, euler.y, euler.z, dot_r, dot_f, dot_u);
+            ++g_failures;
+        }
+    }
+}
+
+// =============================================================================
+// Test 7: SHM Hot-Swap Resilience (Daemon Restart & write_seq Reset on Same Inode)
+// =============================================================================
+void TestShmDaemonRestartHotSwap() {
+    using namespace fpv::rdr2;
+
+    const std::string shm_path = "/dev/shm/realdrone_fpv_shm_hotswap_" + std::to_string(::getpid());
+    PosixShmTestHost host;
+    CHECK(host.Create(shm_path, 10001u));
+    CHECK(host.Region() != nullptr);
+
+    WineShmClient client;
+    ShmClientOptions opts{};
+    opts.posix_path  = shm_path;
+    opts.host_engine = fpv::shm::ShmHostEngine::Rdr2Vulkan;
+    CHECK(client.Connect(opts));
+    CHECK(client.DaemonRestartCount() == 0u);
+
+    // 1. Daemon #1 publishes 50 snapshots (write_seq advances to 50)
+    fpv::shm::ShmHostRenderSnapshot pub{};
+    for (int i = 0; i < 50; ++i) {
+        pub.drone_pos_world_m = {100.0 + static_cast<double>(i), 200.0, 30.0};
+        (void)fpv::shm::ShmPublishRenderSnapshot(host.Region()->render_ring, pub);
+    }
+    fpv::shm::ShmHostRenderSnapshot rx{};
+    CHECK(client.ReadLatestRenderSnapshot(rx));
+    CHECK(rx.seq == 50ULL);
+    CHECK(client.LastRenderSeq() == 50ULL);
+
+    // 2. Daemon #1 cleanly shuts down (daemon_ready = 0) -> reads reject cleanly, IsDaemonAlive false
+    host.Region()->header.daemon_ready.store(0u, std::memory_order_release);
+    CHECK(!client.ReadLatestRenderSnapshot(rx));
+    CHECK(!client.IsDaemonAlive(WineShmClient::MonotonicNowNs(), 5000000000ULL));
+
+    // 3. Daemon #2 restarts on the SAME /dev/shm inode (new daemon_pid = 20002, write_seq reset to 0!)
+    fpv::shm::ShmInitializeRegion(*host.Region(), 20002u);
+    host.Region()->header.daemon_heartbeat_ns.store(WineShmClient::MonotonicNowNs(), std::memory_order_release);
+    CHECK(host.Region()->header.host_connected.load(std::memory_order_acquire) == 0u);
+
+    // Reading while write_seq == 0 returns false, detects restart, and re-asserts host_connected = 1!
+    CHECK(!client.ReadLatestRenderSnapshot(rx));
+    CHECK(client.DaemonRestartCount() == 1u);
+    CHECK(client.ConsumeDaemonRestartFlag());
+    CHECK(!client.ConsumeDaemonRestartFlag()); // Consumed cleanly
+    CHECK(host.Region()->header.host_connected.load(std::memory_order_acquire) == 1u);
+
+    // Daemon #2 publishes seq == 1 (< old seq 50!) -> MUST read immediately with ZERO stall!
+    pub.drone_pos_world_m = {555.25, -444.5, 88.0};
+    const uint64_t new_seq = fpv::shm::ShmPublishRenderSnapshot(host.Region()->render_ring, pub);
+    CHECK(new_seq == 1ULL);
+    CHECK(client.ReadLatestRenderSnapshot(rx));
+    CHECK(rx.seq == 1ULL);
+    CHECK_NEAR(rx.drone_pos_world_m.x, 555.25, 1e-6);
+    CHECK(client.LastRenderSeq() == 1ULL);
+
+    // 4. Same-PID write_seq reset (PID reused = 20002, write_seq advances to 20 then resets to 1!)
+    for (int i = 0; i < 19; ++i) {
+        (void)fpv::shm::ShmPublishRenderSnapshot(host.Region()->render_ring, pub);
+    }
+    CHECK(client.ReadLatestRenderSnapshot(rx));
+    CHECK(rx.seq == 20ULL);
+
+    fpv::shm::ShmInitializeRegion(*host.Region(), 20002u); // Identical PID!
+    pub.drone_pos_world_m = {777.0, 888.0, 99.0};
+    (void)fpv::shm::ShmPublishRenderSnapshot(host.Region()->render_ring, pub);
+    CHECK(client.ReadLatestRenderSnapshot(rx));
+    CHECK(rx.seq == 1ULL);
+    CHECK_NEAR(rx.drone_pos_world_m.x, 777.0, 1e-6);
+    CHECK(client.DaemonRestartCount() == 2u);
+    CHECK(client.ConsumeDaemonRestartFlag());
+    CHECK(host.Region()->header.host_connected.load(std::memory_order_acquire) == 1u);
+}
+
+// =============================================================================
+// Test 8: Betaflight OSD Telemetry Layout & RasterizeOsdGridToRgba Pixel Audit
+// =============================================================================
+void TestBetaflightOsdLayoutAndRasterizer() {
+    using namespace fpv::rdr2;
+
+    auto grid_contains = [](const OsdCellGrid& grid, const char* needle) -> bool {
+        const std::string target(needle);
+        for (uint8_t r = 0; r < grid.rows; ++r) {
+            std::string row_str;
+            row_str.reserve(grid.cols);
+            for (uint8_t c = 0; c < grid.cols; ++c) {
+                const uint16_t ch = grid.chars[static_cast<size_t>(r) * grid.cols + c];
+                row_str.push_back((ch >= 32u && ch < 127u) ? static_cast<char>(ch) : ' ');
+            }
+            if (row_str.find(target) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Verify cell count estimator across 1S, 4S, 6S (including sagged 6S below 3.5V/cell!)
+    CHECK(EstimateLipoCellCount(4.35f, 3.40f) == 1u);
+    CHECK(EstimateLipoCellCount(0.0f,  3.35f) == 1u);
+    CHECK(EstimateLipoCellCount(16.8f, 13.8f) == 4u);
+    CHECK(EstimateLipoCellCount(0.0f,  20.1f) == 6u); // 6S @ 3.35V/cell must NOT misread as 5S!
+    CHECK(EstimateLipoCellCount(25.2f, 22.8f) == 6u);
+
+    // 1. Analog NTSC (30x16) full Betaflight telemetry check
+    fpv::shm::ShmHostRenderSnapshot snap{};
+    snap.drone_vel_world_mps = {15.0, -5.0, 2.0}; // ~56.9 km/h -> 57km/h
+    snap.vbat_ocv_v          = 23.40f;
+    snap.vbat_sag_v          = 22.80f; // 6S -> 3.80V/C
+    snap.ibat_a              = 48.5f;
+    snap.mah_drawn           = 312.0f;
+    snap.elrs_lq_percent     = 99u;
+    snap.elrs_rssi_dbm       = -72;
+    snap.rf.sinr_db          = 14.5f;
+    snap.armed               = 1u;
+    snap.crashed             = 0u;
+    snap.rewind_active       = 0u;
+    snap.flight_mode         = 1u; // LEVEL
+    snap.osd_enabled         = 1u;
+
+    const OsdCellGrid analog_osd = FormatTelemetryOsdGrid(snap, OverlayMode::AnalogNtsc);
+    CHECK(analog_osd.cols == 30u && analog_osd.rows == 16u);
+    CHECK(grid_contains(analog_osd, "LQ 99%"));
+    CHECK(grid_contains(analog_osd, "-72dBm"));
+    CHECK(grid_contains(analog_osd, "5.8G 14.5dB"));
+    CHECK(grid_contains(analog_osd, "ANALOG"));
+    CHECK(grid_contains(analog_osd, "- + -"));
+    CHECK(grid_contains(analog_osd, "22.80V"));
+    CHECK(grid_contains(analog_osd, "3.80V/C"));
+    CHECK(grid_contains(analog_osd, "48.5A"));
+    CHECK(grid_contains(analog_osd, "312mAh"));
+    CHECK(grid_contains(analog_osd, "57km/h"));
+    CHECK(grid_contains(analog_osd, "LEVEL"));
+    CHECK(!grid_contains(analog_osd, "LOW BATT"));
+    CHECK(!grid_contains(analog_osd, "DISARMED"));
+
+    // 2. HDZero (53x20) + ACRO + CRASHED [X/R]
+    snap.flight_mode = 0u; // ACRO
+    snap.crashed     = 1u;
+    const OsdCellGrid hdz_osd = FormatTelemetryOsdGrid(snap, OverlayMode::HdZero36Slice);
+    CHECK(hdz_osd.cols == 53u && hdz_osd.rows == 20u);
+    CHECK(grid_contains(hdz_osd, "HDZ"));
+    CHECK(grid_contains(hdz_osd, "- + -"));
+    CHECK(grid_contains(hdz_osd, "CRASHED [X/R]"));
+    CHECK(grid_contains(hdz_osd, "ACRO"));
+
+    // 3. Clean HD (53x20) + 3D + DISARMED + LOW BATT (< 3.5V/cell)
+    snap.crashed     = 0u;
+    snap.armed       = 0u;
+    snap.flight_mode = 2u; // 3D
+    snap.vbat_ocv_v  = 21.00f;
+    snap.vbat_sag_v  = 20.10f; // 6S -> 3.35V/C < 3.50V/C -> LOW BATT!
+    const OsdCellGrid hd_osd = FormatTelemetryOsdGrid(snap, OverlayMode::CleanOsd);
+    CHECK(grid_contains(hd_osd, "HD"));
+    CHECK(grid_contains(hd_osd, "- + -"));
+    CHECK(grid_contains(hd_osd, "DISARMED"));
+    CHECK(grid_contains(hd_osd, "LOW BATT"));
+    CHECK(grid_contains(hd_osd, "3.35V/C"));
+    CHECK(grid_contains(hd_osd, "3D"));
+
+    // 4. TURTLE + F9 REWIND
+    snap.armed         = 1u;
+    snap.rewind_active = 1u;
+    snap.flight_mode   = 3u; // TURTLE
+    const OsdCellGrid rew_osd = FormatTelemetryOsdGrid(snap, OverlayMode::HdZero36Slice);
+    CHECK(grid_contains(rew_osd, "<< F9 REWIND >>"));
+    CHECK(grid_contains(rew_osd, "TURTLE"));
+
+    // 5. RasterizeOsdGridToRgba non-empty glyph & outline pixel check
+    std::vector<uint8_t> rgba;
+    uint32_t out_w = 0u, out_h = 0u;
+    RasterizeOsdGridToRgba(hd_osd, rgba, out_w, out_h);
+    CHECK(out_w == static_cast<uint32_t>(fpv::shm::kOsdMaxCols) * 8u);
+    CHECK(out_h == static_cast<uint32_t>(fpv::shm::kOsdMaxRows) * 12u);
+    CHECK(rgba.size() == static_cast<size_t>(out_w) * out_h * 4u);
+
+    uint32_t white_fg_pixels = 0u;
+    uint32_t dark_outline_pixels = 0u;
+    for (size_t i = 0; i < rgba.size(); i += 4u) {
+        if (rgba[i] == 255u && rgba[i + 1] == 255u && rgba[i + 2] == 255u && rgba[i + 3] == 255u) {
+            ++white_fg_pixels;
+        } else if (rgba[i] == 8u && rgba[i + 1] == 8u && rgba[i + 2] == 8u && rgba[i + 3] >= 200u) {
+            ++dark_outline_pixels;
+        }
+    }
+    CHECK(white_fg_pixels > 500u);
+    CHECK(dark_outline_pixels > 1000u);
+
+    // Center region around (out_w/2, out_h/2) must contain rendered crosshair pixels
+    uint32_t center_white_pixels = 0u;
+    for (uint32_t y = out_h / 2u - 16u; y <= out_h / 2u + 16u; ++y) {
+        for (uint32_t x = out_w / 2u - 24u; x <= out_w / 2u + 24u; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * out_w + x) * 4u;
+            if (rgba[idx] == 255u && rgba[idx + 3] == 255u) {
+                ++center_white_pixels;
+            }
+        }
+    }
+    CHECK(center_white_pixels >= 15u);
+}
+
+// =============================================================================
+// Test 9: Props-in-View Corner Visibility (120 deg FOV / 25 deg Uptilt) & Color Encoding
+// =============================================================================
+void TestRotorConeCornerVisibilityAndColorEncoding() {
+    using namespace fpv::rdr2;
+
+    const fpv::SimPresetParams preset = fpv::MakePreset51InchFreestyle();
+    fpv::shm::ShmHostRenderSnapshot snap{};
+    snap.drone_pos_world_m   = {1000.0, -500.0, 50.0};
+    snap.drone_orientation   = fpv::Quatd::Identity();
+    snap.camera_pos_world_m  = snap.drone_pos_world_m + fpv::ToVec3d(preset.camera_offset_body_m);
+    const double half_tilt   = 0.5 * static_cast<double>(preset.camera_tilt_deg) * (fpv::kPi / 180.0);
+    snap.camera_orientation  = fpv::Quatd{std::cos(half_tilt), 0.0, -std::sin(half_tilt), 0.0}.normalized();
+    snap.camera_fov_deg      = preset.camera_fov_deg;  // 120 deg
+    snap.camera_tilt_deg     = preset.camera_tilt_deg; // 25 deg
+    snap.rotor_radius_m      = preset.rotor_radius_m;
+    snap.hub_radius_m        = preset.hub_radius_m;
+    snap.hinge_offset_m      = preset.hinge_offset_m;
+    snap.mean_chord_proj_m   = preset.mean_chord_m * std::cos(0.5f * (preset.pitch_root_rad + preset.pitch_tip_rad));
+    snap.num_blades          = preset.num_blades;
+
+    for (int m = 0; m < fpv::kMaxMotors; ++m) {
+        snap.rotor_hub_pos_body_m[m] = preset.motor_pos_body_m[m];
+        snap.rotor_omega_rad_s[m]    = static_cast<float>(preset.motor_spin_dir[m]) * 2600.0f;
+        snap.rotor_psi0_rad[m]       = 0.0f;
+        snap.rotor_tan_cone_angle[m] = 0.06f;
+        for (int b = 0; b < fpv::kMaxBladesPerRotor; ++b) {
+            snap.blade_intact_mask[m][b]  = 0xFFFFu;
+            snap.blade_max_radius_m[m][b] = preset.rotor_radius_m;
+        }
+    }
+
+    const Rdr2RotorOverlayUbo ubo = BuildRotorOverlayUbo(
+        snap, 2560u, 1440u, 0.0083f, 0.0010f, SwapchainColorEncoding::HardwareSrgb);
+    CHECK_NEAR(ubo.cam_pos_world[3], 0.005f, 1e-6f);
+    CHECK_NEAR(ubo.color_params[0], 1.0f, 1e-6f);
+
+    const fpv::Vec3f cam_o{ubo.cam_pos_world[0], ubo.cam_pos_world[1], ubo.cam_pos_world[2]};
+    const fpv::Vec3f cam_r{ubo.cam_right[0],     ubo.cam_right[1],     ubo.cam_right[2]};
+    const fpv::Vec3f cam_u{ubo.cam_up[0],        ubo.cam_up[1],        ubo.cam_up[2]};
+    const fpv::Vec3f cam_f{ubo.cam_forward[0],   ubo.cam_forward[1],   ubo.cam_forward[2]};
+
+    auto cast_ndc = [&](int motor, float ndc_x, float ndc_y) -> CpuRotorConeSample {
+        const fpv::Vec3f rd = (cam_f + cam_r * (ndc_x * ubo.cam_right[3]) + cam_u * (ndc_y * ubo.cam_up[3])).normalized();
+        const float v_scan = std::clamp(0.5f * (1.0f - ndc_y), 0.0f, 1.0f);
+        return EvaluateRotorConeCpuReference(ubo.rotors[motor], cam_o, rd, ubo.cam_pos_world[3], v_scan, 0.0083f, 0.0010f);
+    };
+
+    // 1. Center sightline (ndc = 0, 0) & upper half must have ZERO rotor hits
+    for (int m = 0; m < 4; ++m) {
+        CHECK(!cast_ndc(m, 0.0f, 0.0f).hit);
+        CHECK(!cast_ndc(m, 0.5f, 0.4f).hit);
+        CHECK(!cast_ndc(m, -0.5f, 0.4f).hit);
+    }
+
+    // 2. Sweep lower corners: M1 (Front-Right) visible in lower-right, M3 (Front-Left) in lower-left, M0/M2 rear hidden!
+    int m0_hits = 0, m1_lr_hits = 0, m2_hits = 0, m3_ll_hits = 0;
+    for (int iy = 0; iy < 16; ++iy) {
+        const float ndc_y = -0.95f + (static_cast<float>(iy) / 15.0f) * 0.55f; // [-0.95, -0.40]
+        for (int ix = 0; ix < 16; ++ix) {
+            const float ndc_x_r =  0.20f + (static_cast<float>(ix) / 15.0f) * 0.78f;
+            const float ndc_x_l = -ndc_x_r;
+            if (cast_ndc(1, ndc_x_r, ndc_y).hit) ++m1_lr_hits;
+            if (cast_ndc(3, ndc_x_l, ndc_y).hit) ++m3_ll_hits;
+            if (cast_ndc(0, ndc_x_r, ndc_y).hit || cast_ndc(0, ndc_x_l, ndc_y).hit) ++m0_hits;
+            if (cast_ndc(2, ndc_x_r, ndc_y).hit || cast_ndc(2, ndc_x_l, ndc_y).hit) ++m2_hits;
+        }
+    }
+    CHECK(m1_lr_hits >= 20);
+    CHECK(m3_ll_hits >= 20);
+    CHECK(m0_hits == 0);
+    CHECK(m2_hits == 0);
+
+    // 3. Stationary/disarmed rotor (omega == 0): blade at azimuth 0 MUST stay visible (not vanish!)
+    RotorDiskGpuUbo static_disk = ubo.rotors[1];
+    static_disk.spin_params[0]  = 0.0f; // Disarmed
+    static_disk.spin_params[1]  = 0.0f;
+    static_disk.geom_params[3]  = 0.0f;
+    const fpv::Vec3f static_origin{preset.motor_pos_body_m[1].x + 0.04f, preset.motor_pos_body_m[1].y, 0.08f};
+    const CpuRotorConeSample static_hit = EvaluateRotorConeCpuReference(
+        static_disk, static_origin, fpv::Vec3f{0.0f, 0.0f, -1.0f}, 0.005f, 0.5f, 0.0083f, 0.0010f);
+    CHECK(static_hit.hit);
+    CHECK_NEAR(static_hit.coverage, 1.0f, 1e-4f);
+
+    // 4. Swapchain color-encoding classification & RF push-constant packing (UNORM / sRGB / HDR10 PQ / scRGB)
+#if REALDRONE_HAS_VULKAN_HEADERS
+    CHECK(ClassifySwapchainColorEncoding(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) ==
+          SwapchainColorEncoding::UnormSrgbEncoded);
+    CHECK(ClassifySwapchainColorEncoding(VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) ==
+          SwapchainColorEncoding::HardwareSrgb);
+    CHECK(ClassifySwapchainColorEncoding(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT) ==
+          SwapchainColorEncoding::Hdr10Pq);
+    CHECK(ClassifySwapchainColorEncoding(VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) ==
+          SwapchainColorEncoding::HdrScRgbLinear);
+#endif
+    snap.osd_enabled = 1u;
+    const RfLinkPushConstantsGpu pc_srgb = BuildRfLinkPushConstants(
+        snap, OverlayMode::AnalogNtsc, 7u, SwapchainColorEncoding::HardwareSrgb);
+    CHECK((pc_srgb.osd_flags & 1u) == 1u);
+    CHECK((pc_srgb.osd_flags & 2u) == 2u);
+    CHECK(((pc_srgb.osd_flags >> 2u) & 3u) == 1u);
+
+    const RfLinkPushConstantsGpu pc_hdr = BuildRfLinkPushConstants(
+        snap, OverlayMode::CleanOsd, 8u, SwapchainColorEncoding::HdrScRgbLinear);
+    CHECK(pc_hdr.link_mode == 2u);
+    CHECK((pc_hdr.osd_flags & 3u) == 1u);
+    CHECK(((pc_hdr.osd_flags >> 2u) & 3u) == 3u);
+}
+
 } // namespace
 
 int main() {
@@ -774,11 +1208,15 @@ int main() {
     TestRdr2DualFocusAndCapsuleFan();
     TestPosixShmRoundTripAndHotkeys();
     TestRotorConeMathAndShaderCompilation();
+    TestQuatToRageCamEuler12Poses();
+    TestShmDaemonRestartHotSwap();
+    TestBetaflightOsdLayoutAndRasterizer();
+    TestRotorConeCornerVisibilityAndColorEncoding();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_hosts FAILED with %d failure(s).\n", g_failures);
         return 1;
     }
-    std::printf("test_hosts PASSED (all CP2077 ABI, Streamline, RDR2 dual-focus, SHM & shader checks OK).\n");
+    std::printf("test_hosts PASSED (all CP2077 ABI, Streamline, RDR2 dual-focus, 18-pose RAGE Euler, SHM hot-swap, Betaflight OSD, props-in-view & shader checks OK).\n");
     return 0;
 }

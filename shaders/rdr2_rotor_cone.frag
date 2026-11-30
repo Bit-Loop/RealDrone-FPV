@@ -16,7 +16,7 @@ struct RotorDiskGpu
     vec4 geomParams;        // x = R [m], y = r_hub [m], z = e_beta [m], w = tan(beta_0)
     vec4 spinParams;        // x = omega [rad/s], y = psi0 [rad], z = numBlades, w = meanChordProj [m]
     vec4 bladeMaxRadius;    // Surviving radius r_max[0..3] from uint16_t intact_mask[m][b]
-    vec4 bladeColorTint;    // Polycarbonate blade albedo (rgb) + base opacity (a)
+    vec4 bladeColorTint;    // Linear polycarbonate blade albedo (rgb) + base opacity (a)
 };
 
 layout(set = 0, binding = 0, std140) uniform Rdr2RotorOverlayUBO
@@ -26,15 +26,43 @@ layout(set = 0, binding = 0, std140) uniform Rdr2RotorOverlayUBO
     vec4 camUp;             // xyz = camera up basis,    w = tanHalfFovY
     vec4 camForward;        // xyz = camera forward,     w = readoutTimeSec
     vec4 timingViewport;    // xy = invViewportSize, z = exposureTimeSec, w = activeRotorCount (1..4)
+    vec4 colorParams;       // x = colorSpaceMode (0=UnormSrgb, 1=HwSrgb, 2=Hdr10Pq, 3=HdrScRgb),
+                            // y = hdrPaperWhiteNits (default 203.0), zw = reserved
     RotorDiskGpu rotors[4];
 } u_Rotor;
 
 const float TWO_PI = 6.28318530718;
 
+vec3 LinearToSrgb(vec3 lin)
+{
+    vec3 c  = max(lin, vec3(0.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
+}
+
+vec3 LinearToPq(vec3 linNorm10k)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    vec3 y  = clamp(linNorm10k, vec3(0.0), vec3(1.0));
+    vec3 ym = pow(y, vec3(m1));
+    return pow((c1 + c2 * ym) / (1.0 + c3 * ym), vec3(m2));
+}
+
 // Analytical fraction of exposure sweep [phi0, phi0 + dPhi] overlapping blade [0, bladeArcW]
 float IntegrateWrappedBladeSweep(float phi0, float dPhi, float bladeArcW)
 {
-    float absSweep  = abs(dPhi);
+    float absSweep = abs(dPhi);
+    if (absSweep < 1e-5) {
+        // Stationary / disarmed rotor limit (|omega * T_exp| -> 0): exact static blade indicator
+        float s0 = phi0 - floor(phi0 / TWO_PI) * TWO_PI;
+        return (s0 <= bladeArcW) ? 1.0 : 0.0;
+    }
+
     float fullTurns = floor(absSweep / TWO_PI);
     float remSweep  = absSweep - fullTurns * TWO_PI;
 
@@ -43,7 +71,7 @@ float IntegrateWrappedBladeSweep(float phi0, float dPhi, float bladeArcW)
 
     float o1 = max(0.0, min(s + remSweep, bladeArcW) - max(s, 0.0));
     float o2 = max(0.0, min(s + remSweep, TWO_PI + bladeArcW) - max(s, TWO_PI));
-    return (fullTurns * bladeArcW + o1 + o2) / max(absSweep, 1e-5);
+    return (fullTurns * bladeArcW + o1 + o2) / absSweep;
 }
 
 // Evaluates one rotor disk; returns hit distance tHit (> nearMin) and premultiplied RGBA
@@ -127,6 +155,7 @@ bool EvaluateRotorDisk(
     float psiRead   = psi0 + omega * (vScanline * readoutTimeSec);
 
     float coverageSum = 0.0;
+    float chipStressGlow = 0.0;
     for (int b = 0; b < 4; ++b) {
         if (b >= numBlades) {
             break;
@@ -138,20 +167,39 @@ bool EvaluateRotorDisk(
 
         float psiBladeStart = psiRead + (TWO_PI * float(b)) / float(numBlades);
         float relAngle      = thetaHit - psiBladeStart + 0.5 * bladeArcW;
-        float tipFeather    = clamp((rMaxB - r) / max(0.03 * R, 1e-4), 0.0, 1.0);
-        coverageSum += tipFeather * IntegrateWrappedBladeSweep(relAngle, -dPsiExp, bladeArcW);
+        bool  isChipped     = (rMaxB < 0.97 * R);
+        float featherWidth  = max((isChipped ? 0.015 : 0.03) * R, 1e-4);
+        float tipFeather    = clamp((rMaxB - r) / featherWidth, 0.0, 1.0);
+        float bladeCov      = tipFeather * IntegrateWrappedBladeSweep(relAngle, -dPsiExp, bladeArcW);
+        coverageSum        += bladeCov;
+        if (isChipped && bladeCov > 0.001) {
+            // Polycarbonate stress-whitening crease along fractured blade tip
+            float distToChip = max(rMaxB - r, 0.0);
+            chipStressGlow  += bladeCov * (1.0 - smoothstep(0.0, 0.06 * R, distToChip)) * 0.08;
+        }
     }
 
-    float alpha = clamp(coverageSum * disk.bladeColorTint.a, 0.0, 1.0);
+    float coverage      = clamp(coverageSum, 0.0, 1.0);
+    float rNorm         = clamp((r - rHub) / max(R - rHub, 1e-4), 0.0, 1.0);
+    float radialDensity = mix(1.0, 0.76, rNorm * rNorm);
+    float alpha         = clamp(coverage * disk.bladeColorTint.a * radialDensity, 0.0, 1.0);
     if (alpha < 0.004) {
         return false;
     }
 
-    float fresnelRim = pow(clamp(1.0 - abs(rd.z), 0.0, 1.0), 3.0) * 0.25;
-    vec3 rgb = disk.bladeColorTint.rgb + vec3(fresnelRim);
+    // Authentic smoky polycarbonate shading in linear optical space (IOR ~1.586, F0 ~0.05)
+    vec2  rDir     = pLoc.xy / max(r, 1e-5);
+    vec3  coneN    = normalize(vec3(-k * rDir.x, -k * rDir.y, 1.0));
+    float cosTheta = abs(dot(normalize(rd), coneN));
+    float oneMinus = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float fresnel  = 0.05 + 0.95 * pow(oneMinus, 5.0);
+    float rimSpec  = pow(oneMinus, 3.0) * 0.22;
+    float tipGleam = smoothstep(0.84, 0.98, rNorm) * 0.08 * oneMinus;
+
+    vec3 linRgb = disk.bladeColorTint.rgb + vec3(fresnel * 0.16 + rimSpec + tipGleam + min(chipStressGlow, 0.12));
 
     outTHit = tHit;
-    outPremulColor = vec4(rgb * alpha, alpha);
+    outPremulColor = vec4(linRgb * alpha, alpha);
     return true;
 }
 
@@ -229,5 +277,27 @@ void main()
         discard;
     }
 
-    o_Color = accum;
+    // Encode accumulated linear polycarbonate color to match RDR2's active VkFormat/VkColorSpaceKHR
+    // so swapchain blending (ONE, ONE_MINUS_SRC_ALPHA) never double-gammas or washes out blacks.
+    int   colorMode      = int(u_Rotor.colorParams.x + 0.5);
+    float paperWhiteNits = (u_Rotor.colorParams.y > 10.0) ? u_Rotor.colorParams.y : 203.0;
+    vec3  outPremulRgb   = accum.rgb;
+
+    if (colorMode == 0) {
+        // UNORM sRGB-encoded SDR swapchain (e.g. B8G8R8A8_UNORM): hardware blends directly in sRGB
+        vec3 linRgb  = accum.rgb / max(accum.a, 1e-5);
+        outPremulRgb = LinearToSrgb(linRgb) * accum.a;
+    } else if (colorMode == 1) {
+        // Hardware _SRGB swapchain (e.g. B8G8R8A8_SRGB): hardware blends in linear and OETFs once
+        outPremulRgb = accum.rgb;
+    } else if (colorMode == 2) {
+        // HDR10 ST.2084 PQ swapchain (A2B10G10R10_UNORM + HDR10_ST2084_EXT)
+        vec3 linRgb  = accum.rgb / max(accum.a, 1e-5);
+        outPremulRgb = LinearToPq(linRgb * (paperWhiteNits / 10000.0)) * accum.a;
+    } else {
+        // HDR scRGB linear FP16 swapchain (R16G16B16A16_SFLOAT, 1.0 = 80 nits)
+        outPremulRgb = accum.rgb * (paperWhiteNits / 80.0);
+    }
+
+    o_Color = vec4(outPremulRgb, accum.a);
 }
