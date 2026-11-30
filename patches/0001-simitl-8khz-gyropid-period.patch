@@ -1,0 +1,27 @@
+From: RealDrone-FPV <libfpv-hetero@realdrone-fpv.local>
+Subject: [PATCH] simITL: raise TASK_GYROPID_DESIRED_PERIOD ceiling from 4 kHz (250 us) to 8 kHz (125 us)
+
+Upstream SimITL sets TASK_GYROPID_DESIRED_PERIOD to 250 us (4 kHz),
+capping Betaflight's gyro/PID loop below native 8 kHz ICM-42688-P (125 us)
+operation. Raising the target ceiling to 125 us allows Betaflight's
+gyro.targetLooptime to run natively at 8,000 Hz (D=8 from 64 kHz, 125 us
+exact) or 3,200 Hz BMI270 (D=20 from 64 kHz, alternating 312/313 us on
+uint64_t BF::micros_passed with zero cumulative drift).
+
+Apply to third_party/libfpv/third_party/SimITL after libfpv's simitl/0021
+patch (or with `git apply --ignore-whitespace` on unpatched upstream).
+
+diff --git a/extern/betaflightext/src/main/target/simITL/target.h b/extern/betaflightext/src/main/target/simITL/target.h
+index 01a1be3..7e9f412 100644
+--- a/extern/betaflightext/src/main/target/simITL/target.h
++++ b/extern/betaflightext/src/main/target/simITL/target.h
+@@ -64,8 +64,8 @@ extern char* EEPROM_FILENAME;
+ #define U_ID_1 1
+ #define U_ID_2 2
+ 
+ #undef TASK_GYROPID_DESIRED_PERIOD
+-#define TASK_GYROPID_DESIRED_PERIOD     250 //4k
++#define TASK_GYROPID_DESIRED_PERIOD     125 //8k (ICM-42688-P 8 kHz / BMI270 3.2 kHz ceiling)
+ 
+ #undef SCHEDULER_DELAY_LIMIT
+ #define SCHEDULER_DELAY_LIMIT           1
