@@ -218,7 +218,8 @@ LockedArena AllocateScalablePhysicsArena(const ArenaConfig& cfg) {
         (cfg.size_override_bytes > 0) ? cfg.size_override_bytes
                                       : ComputeTargetArenaBytes(arena.host_phys_ram_bytes);
 
-    const std::size_t page_size     = static_cast<std::size_t>(sysconf(_SC_PAGE_SIZE));
+    const long raw_page_size        = sysconf(_SC_PAGE_SIZE);
+    const std::size_t page_size     = (raw_page_size > 0) ? static_cast<std::size_t>(raw_page_size) : 4096u;
     const std::size_t aligned_bytes = AlignUp(requested, kLargePageSizeBytes);
     const std::size_t hot_bytes     = std::min(aligned_bytes, AlignUp(cfg.hot_lock_bytes, page_size));
     arena.size_bytes                = aligned_bytes;

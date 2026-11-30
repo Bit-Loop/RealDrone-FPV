@@ -43,6 +43,9 @@ discover_l3_cpus() {
   local target_l3="$1"
   local list=""
   for c in /sys/devices/system/cpu/cpu[0-9]*; do
+    if [[ -r "$c/online" ]] && [[ "$(cat "$c/online")" == "0" ]]; then
+      continue
+    fi
     local id_file="$c/cache/index3/id"
     if [[ -r "$id_file" ]] && [[ "$(cat "$id_file")" == "$target_l3" ]]; then
       local num="${c##*/cpu}"
@@ -71,21 +74,29 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# 1. Start native Linux CCD1 daemon (pass extra daemon args via DAEMON_ARGS, e.g. --angle or --outer-tier high256)
+# 1. Start native Linux CCD1 daemon (pass extra daemon args via DAEMON_ARGS, e.g. --mode acro --outer-tier high256)
 rm -f "$SHM_POSIX"
+daemon_extra_args=()
+if [[ -n "${DAEMON_ARGS:-}" ]]; then
+  read -r -a daemon_extra_args <<< "$DAEMON_ARGS"
+fi
 if [[ -n "$CCD1_CPUS" ]]; then
-  taskset -c "$CCD1_CPUS" "$DAEMON_BIN" --shm "$SHM_POSIX" ${DAEMON_ARGS:-} &
+  taskset -c "$CCD1_CPUS" "$DAEMON_BIN" --shm "$SHM_POSIX" "${daemon_extra_args[@]}" &
 else
-  "$DAEMON_BIN" --shm "$SHM_POSIX" ${DAEMON_ARGS:-} &
+  "$DAEMON_BIN" --shm "$SHM_POSIX" "${daemon_extra_args[@]}" &
 fi
 DAEMON_PID=$!
 
 for _ in $(seq 1 100); do
-  [[ -f "$SHM_POSIX" ]] && break
+  if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+    echo "[error] libfpv-hetero-server exited prematurely during startup" >&2
+    exit 1
+  fi
+  [[ -s "$SHM_POSIX" ]] && break
   sleep 0.05
 done
-if [[ ! -f "$SHM_POSIX" ]]; then
-  echo "[error] libfpv-hetero-server did not create $SHM_POSIX" >&2
+if [[ ! -s "$SHM_POSIX" ]]; then
+  echo "[error] libfpv-hetero-server did not initialize $SHM_POSIX" >&2
   exit 1
 fi
 

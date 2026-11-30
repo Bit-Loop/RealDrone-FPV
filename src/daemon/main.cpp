@@ -74,42 +74,51 @@ uint64_t FloorPow2U64(uint64_t v) noexcept {
 }
 
 // =============================================================================
-// Lock-Free Seqlock Latest-Value Mailbox (Single Producer -> Single Consumer)
+// Wait-Free 3-Slot Triple-Buffered Latest-Value Mailbox (SPSC, C++20 Race-Free)
 // =============================================================================
+// Maintains the invariant that {write_idx_, middle_ & 3, read_idx_} is always a
+// permutation of {0, 1, 2}. Producer and consumer never access the same slot
+// concurrently (100% wait-free, zero retry loops, Clang TSan clean).
 template <typename T>
 class alignas(64) SpscLatestBox {
 public:
     static_assert(std::is_trivially_copyable_v<T>, "SpscLatestBox payload must be trivially copyable");
 
     void publish(const T& val) noexcept {
-        const uint64_t s = seq_.load(std::memory_order_relaxed);
-        seq_.store(s + 1ULL, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
-        payload_ = val;
-        seq_.store(s + 2ULL, std::memory_order_release);
+        slots_[write_idx_].payload = val;
+        slots_[write_idx_].seq     = ++write_seq_;
+        const uint32_t prev        = middle_.exchange(write_idx_ | kNewBit, std::memory_order_acq_rel);
+        write_idx_                 = prev & 3u;
     }
 
-    bool tryRead(T& out, uint64_t& last_seen_seq) const noexcept {
-        for (int attempt = 0; attempt < 4; ++attempt) {
-            const uint64_t s1 = seq_.load(std::memory_order_acquire);
-            if (s1 == 0ULL || s1 == last_seen_seq || (s1 & 1ULL) != 0ULL) {
-                return false;
-            }
-            const T copy = payload_;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            const uint64_t s2 = seq_.load(std::memory_order_relaxed);
-            if (s1 == s2) {
-                out           = copy;
-                last_seen_seq = s1;
-                return true;
-            }
+    bool tryRead(T& out, uint64_t& last_seen_seq) noexcept {
+        if ((middle_.load(std::memory_order_relaxed) & kNewBit) == 0u) {
+            return false;
         }
-        return false;
+        const uint32_t prev = middle_.exchange(read_idx_, std::memory_order_acq_rel);
+        read_idx_           = prev & 3u;
+        const uint64_t s    = slots_[read_idx_].seq;
+        if (s == 0ULL || s == last_seen_seq) {
+            return false;
+        }
+        out           = slots_[read_idx_].payload;
+        last_seen_seq = s;
+        return true;
     }
 
 private:
-    alignas(64) std::atomic<uint64_t> seq_{0ULL};
-    alignas(64) T                     payload_{};
+    static constexpr uint32_t kNewBit = 4u;
+
+    struct alignas(64) Slot {
+        uint64_t seq{0ULL};
+        T        payload{};
+    };
+
+    alignas(64) uint32_t              write_idx_{0u};
+    uint64_t                          write_seq_{0ULL};
+    alignas(64) std::atomic<uint32_t> middle_{2u};
+    alignas(64) uint32_t              read_idx_{1u};
+    alignas(64) Slot                  slots_[3]{};
 };
 
 // =============================================================================
@@ -157,6 +166,7 @@ struct alignas(64) ImuToFirmwareMsg {
     uint64_t step_64k;
     uint64_t sim_time_ns;
     uint64_t delta_us;
+    uint32_t reset_epoch;
     float    gyro_aaf_dps[3];
     float    acc_aaf_g[3];
     float    vbat_sag_v;
@@ -174,7 +184,7 @@ struct alignas(64) FirmwareMotorCmdMsg {
     float    motors[fpv::kMaxMotors];
     uint8_t  armed;
     uint8_t  failsafe;
-    uint8_t  flight_mode; // 0 = ACRO, 1 = ANGLE, 3 = TURTLE
+    uint8_t  flight_mode; // 0 = ACRO, 1 = LEVEL/ANGLE, 2 = 3D, 3 = TURTLE
     uint8_t  elrs_lq;
     int8_t   elrs_rssi_dbm;
     int16_t  rc_cmd[4];
@@ -214,11 +224,17 @@ struct alignas(64) CcdContactMsg {
     uint32_t              had_contact;
 };
 
+struct alignas(64) JoltGroundProbeMsg {
+    uint32_t valid;
+    float    ground_z_m;
+};
+
 struct alignas(64) AudioEmitMsg {
-    fpv::DroneState6DOF     state;
-    fpv::aero::BladeSpanSoA rotors[fpv::kMaxMotors];
+    uint64_t                 audio_epoch;
+    fpv::DroneState6DOF      state;
+    fpv::aero::BladeSpanSoA  rotors[fpv::kMaxMotors];
     fpv::audio::ObserverPose observer;
-    uint32_t                substeps_to_emit;
+    uint32_t                 substeps_to_emit;
 };
 
 struct alignas(64) GpuDispatchMsg {
@@ -493,6 +509,7 @@ struct DaemonRuntimeContext {
     SpscQueue<GamepadActionMsg, 16>       gamepad_to_hil_actions;
     SpscLatestBox<PoseToCcdMsg>           hil_to_ccd_pose;
     SpscLatestBox<CcdContactMsg>          ccd_to_hil_contact;
+    SpscLatestBox<JoltGroundProbeMsg>     ccd_to_hil_ground;
     SpscQueue<AudioEmitMsg, 128>          hil_to_audio_queue;
     SpscLatestBox<GpuDispatchMsg>         hil_to_gpu_dispatch;
     SpscLatestBox<fpv::gpu::RotorWakeProbe64> gpu_to_hil_wake;
@@ -500,12 +517,16 @@ struct DaemonRuntimeContext {
 
     // Atomic lifecycle & runtime counters
     std::atomic<bool>     stop{false};
+    std::atomic<bool>     sim_paused{false};
     std::atomic<bool>     gpu_init_done{false};
+    std::atomic<uint64_t> audio_flush_epoch{0ULL};
     std::atomic<uint64_t> hil_substeps{0ULL};
     std::atomic<uint64_t> imu_frames{0ULL};
     std::atomic<uint64_t> fc_ticks{0ULL};
     std::atomic<uint64_t> ccd_sweeps{0ULL};
     std::atomic<uint64_t> chunks_ingested{0ULL};
+    std::atomic<uint64_t> terrain_chunks_ingested{0ULL};
+    std::atomic<double>   lowest_streamed_z_m{1.0e9};
     std::atomic<uint64_t> sdf_evict_epoch{0ULL};
     std::atomic<uint64_t> audio_frames_emitted{0ULL};
     std::atomic<uint64_t> gpu_steps{0ULL};
@@ -603,8 +624,10 @@ int main(int argc, char** argv) {
                 fpv::aero::GetActiveSimdBackendName(),
                 fpv::audio::GetFarassatSimdBackendName());
 
-    // 5b. Start non-blocking Linux PipeWire/PulseAudio playback sink for live sessions
+    // 5b. Start non-blocking Linux PipeWire/PulseAudio playback sink for live sessions (muted until F7)
+    ctx->sim_paused.store(cli.duration_ms == 0ULL, std::memory_order_release);
     if (cli.enable_audio && cli.duration_ms == 0ULL && ctx->shm.region()) {
+        ctx->live_audio.SetMuted(true);
         fpv::audio::LiveAudioConfig acfg{};
         acfg.sample_rate_hz = ctx->shm.region()->audio_ring.sample_rate_hz ? ctx->shm.region()->audio_ring.sample_rate_hz : 48000u;
         if (ctx->live_audio.Start(&ctx->shm.region()->audio_ring, acfg)) {
@@ -648,13 +671,10 @@ int main(int argc, char** argv) {
         ctx->core9_observed_cpu.store(fpv::sys::GetCurrentLogicalCpu(), std::memory_order_relaxed);
 
         fpv::hil::SimitlAdapter simitl{};
-        const FpvFirmwareVTable* vtable = simitl.BindAndGetVTable();
+        (void)simitl.BindAndGetVTable();
         const FpvImuModel imu_model =
             (ctx->preset.imu_model == 1u) ? FPV_IMU_BMI270_3P2KHZ : FPV_IMU_ICM42688P_8KHZ;
         simitl.Init(nullptr, imu_model, ctx->bbl_writer.ring());
-
-        FpvMultiRateScheduler sched{};
-        FpvSchedulerInit(&sched, vtable, imu_model, ctx->preset.elrs_rate_hz, 0);
 
         FpvElrsLinkModel elrs_link{};
         FpvElrsLinkInit(&elrs_link, ctx->preset.elrs_rate_hz, 0, 12000u, 0.0f, 0xE125500ULL);
@@ -713,6 +733,9 @@ int main(int argc, char** argv) {
         uint64_t next_hid_poll_ns = MonotonicNowNs();
         uint64_t next_hotplug_ns  = next_hid_poll_ns + 500000000ULL;
         uint64_t next_elrs_ns     = 1000000000ULL / std::max(1u, ctx->preset.elrs_rate_hz);
+        uint64_t last_sim_time_ns = 0ULL;
+        uint32_t last_reset_epoch = 0u;
+        uint32_t empty_polls      = 0u;
         float    motors[4]        = {0.0f, 0.0f, 0.0f, 0.0f};
         uint64_t fc_tick_counter  = 0ULL;
 
@@ -794,13 +817,30 @@ int main(int argc, char** argv) {
 
             ImuToFirmwareMsg msg{};
             if (!ctx->imu_to_fc_queue.tryPop(msg)) {
-                std::this_thread::yield();
+                ++empty_polls;
+                if (ctx->sim_paused.load(std::memory_order_relaxed) || empty_polls >= 32u) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                } else {
+                    std::this_thread::yield();
+                }
                 continue;
             }
+            empty_polls = 0u;
+
+            // Resync asynchronous ExpressLRS arrival clock immediately on Launch/Respawn/Rewind
+            // so backward sim_time_ns jumps NEVER stall CRSF updates waiting for an old timestamp!
+            const uint64_t base_period_ns = 1000000000ULL / std::max(1u, ctx->preset.elrs_rate_hz);
+            if (msg.reset_epoch != last_reset_epoch ||
+                msg.sim_time_ns < last_sim_time_ns ||
+                next_elrs_ns > msg.sim_time_ns + base_period_ns * 4ULL ||
+                msg.sim_time_ns > next_elrs_ns + base_period_ns * 4ULL) {
+                last_reset_epoch = msg.reset_epoch;
+                next_elrs_ns     = msg.sim_time_ns;
+            }
+            last_sim_time_ns = msg.sim_time_ns;
 
             // Asynchronous ExpressLRS CRSF arrival gating on exact simulation clock
             if (msg.sim_time_ns >= next_elrs_ns) {
-                const uint64_t base_period_ns = 1000000000ULL / std::max(1u, ctx->preset.elrs_rate_hz);
                 const int32_t  jitter_ns      = FpvElrsSampleJitterDeltaNs(&elrs_link);
                 const bool     survived       = FpvElrsSamplePacketSurvival(&elrs_link, msg.force_rf_drop != 0u);
                 tx_pkt.lq_percent             = FpvElrsGetLinkQualityPercent(&elrs_link);
@@ -905,9 +945,33 @@ int main(int argc, char** argv) {
             }
 
             if (c_msg.had_contact || c_msg.damage_changed) {
+                auto sanitize_vec3 = [](fpv::Vec3f& v) noexcept {
+                    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                        v = {0.0f, 0.0f, 0.0f};
+                    }
+                };
+                sanitize_vec3(c_msg.impulse_world);
+                sanitize_vec3(c_msg.torque_world);
+                for (int m = 0; m < fpv::kMaxMotors; ++m) {
+                    if (!std::isfinite(c_msg.rotor_delta_omega[m])) {
+                        c_msg.rotor_delta_omega[m] = 0.0f;
+                    }
+                }
                 c_msg.epoch = ++contact_epoch;
                 ctx->ccd_to_hil_contact.publish(c_msg);
             }
+
+            // Downward Jolt terrain probe directly under quad so Core 8 tracks real ground elevation
+            // accurately across canyons/hills for crash auto-cut and Farassat 1A ground reflections
+            const fpv::Vec3f ray_orig = fpv::ToVec3f(pose.pos_curr_world) + fpv::Vec3f{0.0f, 0.0f, 0.15f};
+            const auto g_hit          = ctx->jolt_cache->CastRay(ray_orig, fpv::Vec3f{0.0f, 0.0f, -30.0f});
+            JoltGroundProbeMsg g_msg{};
+            if (g_hit.hit && std::isfinite(g_hit.position.z) &&
+                static_cast<double>(g_hit.position.z) <= pose.pos_curr_world.z + 0.05) {
+                g_msg.valid      = 1u;
+                g_msg.ground_z_m = g_hit.position.z;
+            }
+            ctx->ccd_to_hil_ground.publish(g_msg);
         }
     });
 
@@ -925,6 +989,30 @@ int main(int argc, char** argv) {
                     ctx->sdf_compiler->EvictChunkBricks(chunk_msg.chunk_coord_32m);
                     ctx->sdf_evict_epoch.fetch_add(1ULL, std::memory_order_release);
                 } else {
+                    const uint32_t n_tris = std::min(chunk_msg.num_triangles, fpv::shm::kMaxChunkTriangles);
+                    const uint32_t n_box  = std::min(chunk_msg.num_boxes, fpv::shm::kMaxChunkBoxes);
+                    if (n_tris > 0u || n_box > 0u) {
+                        double chunk_min_z = 1.0e9;
+                        for (uint32_t ti = 0u; ti < n_tris; ++ti) {
+                            const auto& tri = chunk_msg.triangles[ti];
+                            if (std::isfinite(tri.v0.z)) chunk_min_z = std::min(chunk_min_z, static_cast<double>(tri.v0.z));
+                            if (std::isfinite(tri.v1.z)) chunk_min_z = std::min(chunk_min_z, static_cast<double>(tri.v1.z));
+                            if (std::isfinite(tri.v2.z)) chunk_min_z = std::min(chunk_min_z, static_cast<double>(tri.v2.z));
+                        }
+                        for (uint32_t bi = 0u; bi < n_box; ++bi) {
+                            const auto& bx = chunk_msg.boxes[bi];
+                            const double bz = static_cast<double>(bx.center_world_m.z) -
+                                              std::fabs(static_cast<double>(bx.half_extents_m.z));
+                            if (std::isfinite(bz)) chunk_min_z = std::min(chunk_min_z, bz);
+                        }
+                        if (chunk_min_z < 1.0e8) {
+                            double prev = ctx->lowest_streamed_z_m.load(std::memory_order_relaxed);
+                            while (chunk_min_z < prev &&
+                                   !ctx->lowest_streamed_z_m.compare_exchange_weak(
+                                       prev, chunk_min_z, std::memory_order_release, std::memory_order_relaxed)) {}
+                        }
+                        ctx->terrain_chunks_ingested.fetch_add(1ULL, std::memory_order_release);
+                    }
                     ctx->sdf_compiler->SubmitShmChunkAsync(chunk_msg);
                 }
                 ctx->chunks_ingested.fetch_add(1ULL, std::memory_order_relaxed);
@@ -946,9 +1034,38 @@ int main(int argc, char** argv) {
         fpv::audio::InitFarassat1A(*synth);
 
         auto emit_msg = std::make_unique<AudioEmitMsg>();
+        std::vector<float> silence_lr(512u * 2u, 0.0f);
+        uint64_t local_audio_epoch = 0ULL;
+        bool     has_prefetched    = false;
+
         while (!ctx->stop.load(std::memory_order_acquire)) {
-            if (!ctx->hil_to_audio_queue.tryPop(*emit_msg)) {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            const uint64_t target_ep = ctx->audio_flush_epoch.load(std::memory_order_acquire);
+            if (target_ep != local_audio_epoch) {
+                has_prefetched = false;
+                while (ctx->hil_to_audio_queue.tryPop(*emit_msg)) {
+                    if (emit_msg->audio_epoch >= target_ep) {
+                        has_prefetched = true;
+                        break;
+                    }
+                }
+                // Reset Farassat 1A ring & dipole history cleanly so teleport/unpause never emits
+                // a dF/dt impulse pop or stale pre-pause audio blip
+                fpv::audio::InitFarassat1A(*synth);
+                if (auto* shm_region = ctx->shm.region()) {
+                    (void)fpv::shm::ShmAudioWrite(shm_region->audio_ring, silence_lr.data(), 512u);
+                }
+                local_audio_epoch = target_ep;
+            }
+
+            if (!has_prefetched) {
+                if (!ctx->hil_to_audio_queue.tryPop(*emit_msg)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    continue;
+                }
+            } else {
+                has_prefetched = false;
+            }
+            if (emit_msg->audio_epoch < local_audio_epoch) {
                 continue;
             }
             const uint32_t reps = std::clamp(emit_msg->substeps_to_emit, 1u, 20u);
@@ -1122,6 +1239,10 @@ int main(int argc, char** argv) {
     // Wait until Core 15 finishes GPU Green Context init before launching Core 8 realtime flight loop
     while (!ctx->gpu_init_done.load(std::memory_order_acquire) &&
            !ctx->stop.load(std::memory_order_acquire)) {
+        if (g_signal_stop.load(std::memory_order_acquire)) {
+            ctx->stop.store(true, std::memory_order_release);
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -1147,11 +1268,16 @@ int main(int argc, char** argv) {
         fpv::Vec3f ambient_wind_mps{0.0f, 0.0f, 0.0f};
         // In live interactive mode (--duration-ms == 0), stay quietly paused & muted until
         // the host game sends LaunchDrone (F7) so props don't spin up before the game loads!
-        bool       paused        = (ctx->cli.duration_ms == 0ULL);
-        uint8_t    osd_enabled   = 1u;
-        uint8_t    rewind_active = 0u;
-        uint32_t   link_mode     = 0u;
+        bool       paused           = (ctx->cli.duration_ms == 0ULL);
+        ctx->sim_paused.store(paused, std::memory_order_release);
+        uint8_t    osd_enabled      = 1u;
+        uint8_t    rewind_active    = 0u;
+        uint32_t   link_mode        = 0u;
         uint32_t   reset_flow_epoch = 0u;
+        uint32_t   sim_reset_epoch  = 0u;
+        uint64_t   active_audio_epoch = ctx->audio_flush_epoch.load(std::memory_order_acquire);
+        uint64_t   terrain_chunks_at_launch = 0ULL;
+        double     launch_z_m       = 1.5;
 
         FirmwareMotorCmdMsg latest_cmd{};
         for (int m = 0; m < fpv::kMaxMotors; ++m) latest_cmd.motors[m] = 0.25f;
@@ -1159,8 +1285,11 @@ int main(int argc, char** argv) {
         latest_cmd.elrs_rssi_dbm = -52;
         uint64_t last_cmd_seq    = 0ULL;
 
-        CcdContactMsg latest_contact{};
-        uint64_t      last_contact_seq = 0ULL;
+        CcdContactMsg      latest_contact{};
+        uint64_t           last_contact_seq = 0ULL;
+        JoltGroundProbeMsg latest_jolt_ground{};
+        bool               has_jolt_ground = false;
+        uint64_t           last_ground_seq = 0ULL;
 
         fpv::gpu::RotorWakeProbe64 latest_wake{};
         bool                       has_wake = false;
@@ -1174,9 +1303,91 @@ int main(int argc, char** argv) {
         uint64_t last_rf_seq       = 0ULL;
 
         auto audio_msg_buf = std::make_unique<AudioEmitMsg>();
-        uint64_t frame_counter   = 0ULL;
-        uint64_t crash_tumble_ns = 0ULL;
-        float    osd_ibat_lpf_a  = 0.45f;
+        uint64_t frame_counter        = 0ULL;
+        uint64_t crash_tumble_ns      = 0ULL;
+        uint64_t jolt_contact_hold_ns = 0ULL;
+        float    osd_ibat_lpf_a       = static_cast<float>(phys.battery.quiescent_load_a);
+
+        auto flush_audio = [&]() noexcept {
+            active_audio_epoch = ctx->audio_flush_epoch.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+        };
+
+        auto reset_flight_state = [&](const fpv::Vec3d& spawn_pos,
+                                      const fpv::Quatd& spawn_orient,
+                                      bool clear_rewind) noexcept {
+            const float saved_rho = phys.air_density_kgm3;
+            fpv::aero::InitQuadPhysicsEngine(phys, ctx->preset, spawn_pos, 1.0);
+            if (saved_rho > 0.2f && saved_rho < 3.0f) {
+                phys.air_density_kgm3 = saved_rho;
+            }
+            phys.state.orientation = (spawn_orient.normSq() > 0.01)
+                                         ? spawn_orient.normalized()
+                                         : fpv::Quatd::Identity();
+            phys.enable_ground_plane = true;
+            launch_z_m               = spawn_pos.z;
+            phys.ground_z_m          = launch_z_m - 1.30;
+            terrain_chunks_at_launch = ctx->terrain_chunks_ingested.load(std::memory_order_acquire);
+            ctx->lowest_streamed_z_m.store(1.0e9, std::memory_order_release);
+            phys.state.armed         = 1u;
+            phys.state.crashed       = 0u;
+            phys.state.flight_mode   = latest_cmd.flight_mode;
+            crash_tumble_ns          = 0ULL;
+            jolt_contact_hold_ns     = 0ULL;
+            osd_ibat_lpf_a           = static_cast<float>(phys.battery.quiescent_load_a);
+            rewind_active            = 0u;
+            has_wake                 = false;
+            has_jolt_ground          = false;
+            latest_jolt_ground       = {};
+            if (clear_rewind) {
+                ctx->rewind_buf.clear();
+            }
+            ++reset_flow_epoch;
+            ++sim_reset_epoch;
+            flush_audio();
+        };
+
+        auto apply_rewind = [&](double seconds_back) noexcept {
+            fpv::daemon::RewindSnapshot rewound{};
+            if (!ctx->rewind_buf.rewindBySeconds(seconds_back, rewound)) {
+                return;
+            }
+            phys.state                = rewound.state;
+            // Critical: resync reported_imu_time_us so StepQuadImuFrame never underflows delta_us!
+            phys.reported_imu_time_us = phys.state.sim_time_ns / 1000ULL;
+
+            // Resync powertrain (SoC, mAh, polarization RC, shaft speeds) from rewound telemetry
+            const double cap_mah          = std::max(1.0, phys.battery.capacity_ah * 1000.0);
+            phys.powertrain.mah_drawn     = std::max(0.0, static_cast<double>(rewound.state.mah_drawn));
+            phys.powertrain.soc_0_1       = std::clamp(1.0 - phys.powertrain.mah_drawn / cap_mah, 0.0, 1.0);
+            phys.powertrain.v_p1_v        = 0.0;
+            phys.powertrain.v_p2_v        = 0.0;
+            phys.powertrain.v_ocv_pack_v  = static_cast<double>(rewound.state.vbat_ocv_v);
+            phys.powertrain.v_bus_v       = static_cast<double>(rewound.state.vbat_sag_v);
+            phys.powertrain.i_pack_a      = static_cast<double>(rewound.state.ibat_a);
+            for (int m = 0; m < fpv::kMaxMotors; ++m) {
+                const double s_dir = static_cast<double>(phys.powertrain.spin_dir[m]);
+                phys.powertrain.omega_mag_rad_s[m]  = s_dir * static_cast<double>(rewound.state.rotors.omega_rad_s[m]);
+                phys.powertrain.omega_dot_rad_s2[m] = 0.0;
+                phys.powertrain.phase_current_a[m]  = 0.0;
+                phys.powertrain.bus_current_a[m]    = 0.0;
+                fpv::aero::SyncDamageFromState(phys.rotors[m], m, phys.state.damage);
+                fpv::aero::ExportDamageMassProps(phys.rotors[m], m, phys.state.damage);
+            }
+            phys.last_damage_epoch = phys.state.damage.damage_epoch;
+            fpv::aero::InitVirtualImu(phys.imu, fpv::aero::MakeImuConfigFromPreset(ctx->preset));
+
+            latest_wake          = rewound.wake_probe;
+            latest_rf            = rewound.rf_state;
+            latest_rf.link_mode  = link_mode;
+            phys.state.crashed   = 0u;
+            crash_tumble_ns      = 0ULL;
+            jolt_contact_hold_ns = 0ULL;
+            osd_ibat_lpf_a       = std::max(static_cast<float>(phys.battery.quiescent_load_a), rewound.state.ibat_a);
+            rewind_active        = 1u;
+            ++reset_flow_epoch;
+            ++sim_reset_epoch;
+            flush_audio();
+        };
 
         const auto run_start_tp = SteadyClock::now();
         auto       next_tick_tp = run_start_tp;
@@ -1211,31 +1422,14 @@ int main(int argc, char** argv) {
             GamepadActionMsg gact{};
             while (ctx->gamepad_to_hil_actions.tryPop(gact)) {
                 if (gact.action_kind == 1u) {
-                    fpv::daemon::RewindSnapshot rewound{};
-                    if (ctx->rewind_buf.rewindBySeconds(3.0, rewound)) {
-                        phys.state = rewound.state;
-                        for (int m = 0; m < fpv::kMaxMotors; ++m) {
-                            fpv::aero::SyncDamageFromState(phys.rotors[m], m, phys.state.damage);
-                        }
-                        latest_wake        = rewound.wake_probe;
-                        latest_rf          = rewound.rf_state;
-                        phys.state.crashed = 0u;
-                        crash_tumble_ns    = 0ULL;
-                        rewind_active      = 1u;
-                        ++reset_flow_epoch;
-                    }
+                    apply_rewind(3.0);
                 } else if (gact.action_kind == 2u) {
                     rewind_active = 0u;
                 } else if (gact.action_kind == 3u) {
-                    fpv::aero::InitQuadPhysicsEngine(
-                        phys, ctx->preset, fpv::ToVec3d(pilot_pos_world) + fpv::Vec3d{0.0, 0.0, 1.25}, 1.0);
-                    phys.ground_z_m  = static_cast<double>(pilot_pos_world.z) - 0.05;
-                    phys.state.armed = 1u;
-                    phys.state.crashed = 0u;
-                    crash_tumble_ns  = 0ULL;
-                    osd_ibat_lpf_a   = 0.45f;
-                    rewind_active    = 0u;
-                    ++reset_flow_epoch;
+                    reset_flight_state(
+                        fpv::ToVec3d(pilot_pos_world) + fpv::Vec3d{0.0, 0.0, 1.25},
+                        fpv::Quatd::Identity(),
+                        true);
                 } else if (gact.action_kind == 4u) {
                     osd_enabled = osd_enabled ? 0u : 1u;
                 }
@@ -1245,38 +1439,24 @@ int main(int argc, char** argv) {
             while (ctx->shm.popCommand(cmd_evt)) {
                 switch (cmd_evt.type) {
                     case fpv::shm::ShmCommandType::LaunchDrone:
-                        phys.state.pos_world_m    = cmd_evt.pos_world_m;
-                        phys.state.vel_world_mps  = {0.0, 0.0, 0.0};
-                        phys.state.orientation    = (cmd_evt.orientation.normSq() > 0.01)
-                                                        ? cmd_evt.orientation.normalized()
-                                                        : fpv::Quatd{1.0, 0.0, 0.0, 0.0};
-                        phys.state.omega_body_rad_s = {0.0, 0.0, 0.0};
-                        phys.state.armed          = 1u;
-                        phys.state.crashed        = 0u;
-                        phys.ground_z_m           = cmd_evt.pos_world_m.z - 1.30;
-                        crash_tumble_ns           = 0ULL;
-                        osd_ibat_lpf_a            = 0.45f;
-                        paused                    = false;
-                        ++reset_flow_epoch;
+                        reset_flight_state(cmd_evt.pos_world_m, cmd_evt.orientation, true);
+                        paused = false;
+                        ctx->sim_paused.store(false, std::memory_order_release);
                         break;
                     case fpv::shm::ShmCommandType::ToggleOverlay:
-                        osd_enabled = osd_enabled ? 0u : 1u;
+                        // Support both RDR2 4-state OverlayMode (0=Analog,1=HDZero,2=Clean,3=Disabled)
+                        // and legacy pure toggle (param_u32 == 0) cleanly
+                        if (cmd_evt.param_u32 == 3u) {
+                            osd_enabled = 0u;
+                        } else if (cmd_evt.param_u32 == 1u || cmd_evt.param_u32 == 2u) {
+                            osd_enabled = 1u;
+                        } else {
+                            osd_enabled = osd_enabled ? 0u : 1u;
+                        }
                         break;
                     case fpv::shm::ShmCommandType::RewindTrigger: {
-                        fpv::daemon::RewindSnapshot rewound{};
                         const double secs = (cmd_evt.param_f32 > 0.0f) ? static_cast<double>(cmd_evt.param_f32) : 2.0;
-                        if (ctx->rewind_buf.rewindBySeconds(secs, rewound)) {
-                            phys.state = rewound.state;
-                            for (int m = 0; m < fpv::kMaxMotors; ++m) {
-                                fpv::aero::SyncDamageFromState(phys.rotors[m], m, phys.state.damage);
-                            }
-                            latest_wake        = rewound.wake_probe;
-                            latest_rf          = rewound.rf_state;
-                            phys.state.crashed = 0u;
-                            crash_tumble_ns    = 0ULL;
-                            rewind_active      = 1u;
-                            ++reset_flow_epoch;
-                        }
+                        apply_rewind(secs);
                         break;
                     }
                     case fpv::shm::ShmCommandType::RewindRelease:
@@ -1287,35 +1467,46 @@ int main(int argc, char** argv) {
                             (cmd_evt.pos_world_m.lengthSq() > 1e-3)
                                 ? cmd_evt.pos_world_m
                                 : (fpv::ToVec3d(pilot_pos_world) + fpv::Vec3d{0.0, 0.0, 1.25});
-                        fpv::aero::InitQuadPhysicsEngine(phys, ctx->preset, spawn_p, 1.0);
-                        phys.ground_z_m    = spawn_p.z - 1.30;
-                        phys.state.armed   = 1u;
-                        phys.state.crashed = 0u;
-                        crash_tumble_ns    = 0ULL;
-                        osd_ibat_lpf_a     = 0.45f;
-                        paused             = false;
-                        rewind_active      = 0u;
-                        ++reset_flow_epoch;
+                        reset_flight_state(spawn_p, cmd_evt.orientation, true);
+                        paused = false;
+                        ctx->sim_paused.store(false, std::memory_order_release);
                         break;
                     }
                     case fpv::shm::ShmCommandType::RecallToPilot:
-                        phys.state.armed = 0u;
-                        paused           = true;
+                        phys.state.armed     = 0u;
+                        paused               = true;
+                        ctx->sim_paused.store(true, std::memory_order_release);
+                        rewind_active        = 0u;
+                        crash_tumble_ns      = 0ULL;
+                        jolt_contact_hold_ns = 0ULL;
+                        ctx->live_audio.SetMuted(true);
+                        flush_audio();
                         break;
                     case fpv::shm::ShmCommandType::RepairProps:
                         phys.state.damage.resetIntact(ctx->preset.rotor_radius_m);
                         phys.state.damage.damage_epoch++;
                         for (int m = 0; m < fpv::kMaxMotors; ++m) {
                             fpv::aero::SyncDamageFromState(phys.rotors[m], m, phys.state.damage);
+                            fpv::aero::ExportDamageMassProps(phys.rotors[m], m, phys.state.damage);
                         }
+                        phys.last_damage_epoch = phys.state.damage.damage_epoch;
                         break;
                     case fpv::shm::ShmCommandType::SetLinkMode:
                         link_mode           = cmd_evt.param_u32;
                         latest_rf.link_mode = link_mode;
                         break;
-                    case fpv::shm::ShmCommandType::SetPaused:
-                        paused = (cmd_evt.param_u32 != 0u);
+                    case fpv::shm::ShmCommandType::SetPaused: {
+                        const bool next_paused = (cmd_evt.param_u32 != 0u);
+                        if (next_paused != paused) {
+                            paused = next_paused;
+                            ctx->sim_paused.store(paused, std::memory_order_release);
+                            if (paused) {
+                                ctx->live_audio.SetMuted(true);
+                            }
+                            flush_audio();
+                        }
                         break;
+                    }
                     default:
                         break;
                 }
@@ -1326,6 +1517,31 @@ int main(int argc, char** argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 next_tick_tp = SteadyClock::now();
                 continue;
+            }
+
+            const double frame_dt_d = static_cast<double>(frame_period_ns) * 1e-9;
+
+            // 1c. Dynamic RDR2 terrain height handling:
+            // Once RDR2 streams local terrain chunks (>= 4), gracefully lower the analytical
+            // safety floor below launch elevation (launch_z - 250 m or lowest streamed triangle - 50 m)
+            // so diving down canyons/cliffs below Arthur never strikes an invisible flat launch plane,
+            // while Jolt CCD & downward terrain probes provide real terrain ground contact!
+            if (ctx->ccd_to_hil_ground.tryRead(latest_jolt_ground, last_ground_seq)) {
+                has_jolt_ground = (latest_jolt_ground.valid != 0u);
+            }
+            const uint64_t total_terrain_chunks = ctx->terrain_chunks_ingested.load(std::memory_order_acquire);
+            const uint64_t chunks_since_launch  = (total_terrain_chunks >= terrain_chunks_at_launch)
+                                                      ? (total_terrain_chunks - terrain_chunks_at_launch)
+                                                      : 0ULL;
+            if (chunks_since_launch >= 4ULL) {
+                double target_floor_z = launch_z_m - 250.0;
+                const double min_streamed = ctx->lowest_streamed_z_m.load(std::memory_order_acquire);
+                if (min_streamed < 1.0e8) {
+                    target_floor_z = std::min(target_floor_z, min_streamed - 50.0);
+                }
+                if (phys.ground_z_m > target_floor_z) {
+                    phys.ground_z_m = std::max(target_floor_z, phys.ground_z_m - 80.0 * frame_dt_d);
+                }
             }
 
             // 2. Pull latest motor commands (Core 9), contact impulse/damage (Core 10), wake/RF (Core 15)
@@ -1339,14 +1555,63 @@ int main(int argc, char** argv) {
                 phys.state.armed = (phys.state.crashed != 0u) ? 0u : latest_cmd.armed;
             }
 
+            fpv::Vec3d ext_force_world{0.0, 0.0, 0.0};
+            fpv::Vec3d ext_torque_body{0.0, 0.0, 0.0};
+            if (ctx->ccd_to_hil_contact.tryRead(latest_contact, last_contact_seq)) {
+                if (latest_contact.damage_changed) {
+                    phys.state.damage = latest_contact.updated_damage;
+                    for (int m = 0; m < fpv::kMaxMotors; ++m) {
+                        fpv::aero::SyncDamageFromState(phys.rotors[m], m, phys.state.damage);
+                        fpv::aero::ExportDamageMassProps(phys.rotors[m], m, phys.state.damage);
+                    }
+                    phys.last_damage_epoch = phys.state.damage.damage_epoch;
+                }
+                if (latest_contact.had_contact) {
+                    jolt_contact_hold_ns = 150000000ULL; // 150 ms hold for continuous Jolt tumble detection
+                    const double inv_frame_dt = 1.0e9 / static_cast<double>(frame_period_ns);
+                    const fpv::Vec3d f_w = fpv::ToVec3d(latest_contact.impulse_world) * inv_frame_dt;
+                    const fpv::Vec3d t_b = phys.state.orientation.rotateInverse(
+                        fpv::ToVec3d(latest_contact.torque_world) * inv_frame_dt);
+                    if (std::isfinite(f_w.x) && std::isfinite(f_w.y) && std::isfinite(f_w.z)) {
+                        ext_force_world = f_w;
+                    }
+                    if (std::isfinite(t_b.x) && std::isfinite(t_b.y) && std::isfinite(t_b.z)) {
+                        ext_torque_body = t_b;
+                    }
+                    for (int m = 0; m < fpv::kMaxMotors; ++m) {
+                        const double d_om = static_cast<double>(latest_contact.rotor_delta_omega[m]);
+                        if (std::isfinite(d_om) && d_om != 0.0) {
+                            const double s_dir   = static_cast<double>(phys.powertrain.spin_dir[m]);
+                            const double old_mag = phys.powertrain.omega_mag_rad_s[m];
+                            const double d_mag   = s_dir * d_om;
+                            if (old_mag > 0.0) {
+                                phys.powertrain.omega_mag_rad_s[m] = std::max(0.0, old_mag + d_mag);
+                            } else if (old_mag < 0.0) {
+                                phys.powertrain.omega_mag_rad_s[m] = std::min(0.0, old_mag + d_mag);
+                            }
+                        }
+                    }
+                }
+            } else if (jolt_contact_hold_ns > 0ULL) {
+                jolt_contact_hold_ns = (jolt_contact_hold_ns > frame_period_ns)
+                                           ? (jolt_contact_hold_ns - frame_period_ns)
+                                           : 0ULL;
+            }
+
             // Betaflight-style inverted / ground-tumble crash auto-cut (disabled in 3D mode!)
-            // Prevents motors from fighting the ground upside-down and burning the LiPo for 30 s.
+            // Works accurately against both the analytical safety floor and streamed Jolt RDR2 terrain!
             if (phys.state.armed != 0u && phys.state.flight_mode != 2u) {
                 const fpv::Vec3d up_w = phys.state.orientation.rotate(fpv::Vec3d{0.0, 0.0, 1.0});
-                const bool on_ground  = phys.enable_ground_plane && (phys.state.pos_world_m.z <= phys.ground_z_m + 0.15);
-                const bool inverted   = (up_w.z < -0.25);
-                const bool stalled    = (phys.state.vel_world_mps.length() < 0.85) &&
-                                        (phys.state.omega_body_rad_s.length() > 2.5);
+                const bool on_analytical_ground =
+                    phys.enable_ground_plane && (phys.state.pos_world_m.z <= phys.ground_z_m + 0.15);
+                const bool on_jolt_ground =
+                    (jolt_contact_hold_ns > 0ULL) ||
+                    (has_jolt_ground &&
+                     phys.state.pos_world_m.z <= static_cast<double>(latest_jolt_ground.ground_z_m) + 0.22);
+                const bool on_ground = on_analytical_ground || on_jolt_ground;
+                const bool inverted  = (up_w.z < -0.25);
+                const bool stalled   = (phys.state.vel_world_mps.length() < 0.85) &&
+                                       (phys.state.omega_body_rad_s.length() > 2.5);
                 if (on_ground && (inverted || stalled)) {
                     crash_tumble_ns += frame_period_ns;
                     if (crash_tumble_ns >= 600000000ULL) { // 0.6 s sustained ground flip/tumble
@@ -1373,23 +1638,6 @@ int main(int argc, char** argv) {
                 latest_rf.link_mode = link_mode;
             }
 
-            fpv::Vec3d ext_force_world{0.0, 0.0, 0.0};
-            fpv::Vec3d ext_torque_body{0.0, 0.0, 0.0};
-            if (ctx->ccd_to_hil_contact.tryRead(latest_contact, last_contact_seq)) {
-                if (latest_contact.damage_changed) {
-                    phys.state.damage = latest_contact.updated_damage;
-                    for (int m = 0; m < fpv::kMaxMotors; ++m) {
-                        fpv::aero::SyncDamageFromState(phys.rotors[m], m, phys.state.damage);
-                    }
-                }
-                if (latest_contact.had_contact) {
-                    const double inv_frame_dt = 1.0e9 / static_cast<double>(frame_period_ns);
-                    ext_force_world = fpv::ToVec3d(latest_contact.impulse_world) * inv_frame_dt;
-                    ext_torque_body = phys.state.orientation.rotateInverse(
-                        fpv::ToVec3d(latest_contact.torque_world) * inv_frame_dt);
-                }
-            }
-
             // Capture previous pose/azimuth for 32 kHz swept blade-tip CCD
             const fpv::Vec3d pos_prev  = phys.state.pos_world_m;
             const fpv::Quatd quat_prev = phys.state.orientation;
@@ -1411,7 +1659,7 @@ int main(int argc, char** argv) {
 
             // Realistic 10 Hz Betaflight ESC/INA219 current sensor LPF so OSD amps don't flicker on 125us braking spikes
             {
-                const float frame_dt_s = static_cast<float>(frame_period_ns) * 1e-9f;
+                const float frame_dt_s = static_cast<float>(frame_dt_d);
                 const float alpha_i    = frame_dt_s / (0.10f + frame_dt_s);
                 osd_ibat_lpf_a        += alpha_i * (std::max(0.0f, fb.ibat_a) - osd_ibat_lpf_a);
             }
@@ -1425,6 +1673,7 @@ int main(int argc, char** argv) {
             imu_msg.step_64k      = fb.step_64k;
             imu_msg.sim_time_ns   = fb.sim_time_ns;
             imu_msg.delta_us      = delta_us;
+            imu_msg.reset_epoch   = sim_reset_epoch;
             for (int a = 0; a < 3; ++a) {
                 imu_msg.gyro_aaf_dps[a] = fb.gyro_aaf_dps[a];
                 imu_msg.acc_aaf_g[a]    = fb.acc_aaf_g[a];
@@ -1456,7 +1705,8 @@ int main(int argc, char** argv) {
             ctx->hil_to_ccd_pose.publish(p_msg);
 
             // 6. Push blade dipole state -> Core 14 (Farassat 1A stereo synthesis, onboard FPV mic perspective)
-            audio_msg_buf->state = phys.state;
+            audio_msg_buf->audio_epoch = active_audio_epoch;
+            audio_msg_buf->state       = phys.state;
             // Onboard FPV camera mic moves with the airframe (zero frame-to-mic Doppler warble,
             // full blade-tip rotational Mach & ground-reflection comb filtering preserved!)
             audio_msg_buf->state.vel_world_mps = {0.0, 0.0, 0.0};
@@ -1464,9 +1714,14 @@ int main(int argc, char** argv) {
             {
                 const fpv::Vec3d cam_fwd = phys.state.orientation.rotate(fpv::Vec3d{1.0, 0.0, 0.0});
                 const fpv::Vec3d cam_rgt = phys.state.orientation.rotate(fpv::Vec3d{0.0, -1.0, 0.0});
+                const double acoustic_ground_z =
+                    has_jolt_ground
+                        ? std::min(static_cast<double>(latest_jolt_ground.ground_z_m),
+                                   phys.state.pos_world_m.z - 0.05)
+                        : phys.ground_z_m;
                 audio_msg_buf->observer.pos_world_m     = phys.state.pos_world_m - cam_fwd * 0.65;
                 audio_msg_buf->observer.right_dir_world = cam_rgt;
-                audio_msg_buf->observer.ground_z_m      = phys.ground_z_m;
+                audio_msg_buf->observer.ground_z_m      = acoustic_ground_z;
             }
             audio_msg_buf->substeps_to_emit = substeps_per_frame;
             ctx->hil_to_audio_queue.tryPush(*audio_msg_buf);

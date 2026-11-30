@@ -79,6 +79,10 @@ bool AsyncBlackboxWriter::writeFrame8kHz(const BlackboxFrame8kHz& frame) noexcep
 bool AsyncBlackboxWriter::startAsyncFileWriter(const std::string& output_path, uint32_t flush_interval_ms) {
     if (!ring_.data || output_path.empty()) return false;
     if (running_.load(std::memory_order_acquire)) return false;
+    // Reap a previously exited flusher thread before spawning a new one
+    if (flusher_thread_.joinable()) {
+        flusher_thread_.join();
+    }
 
     FILE* fp = std::fopen(output_path.c_str(), "wb");
     if (!fp) return false;
@@ -196,9 +200,14 @@ void InstantRewindBuffer::record(const RewindSnapshot& snap) noexcept {
 
 bool InstantRewindBuffer::recordIfDue(const RewindSnapshot& snap) noexcept {
     if (!slots_ || capacity_ == 0) return false;
-    if (count_ > 0 && snap.sim_time_ns >= last_recorded_ns_ &&
-        (snap.sim_time_ns - last_recorded_ns_) < capture_interval_ns_) {
-        return false;
+    if (count_ > 0) {
+        if (snap.sim_time_ns < last_recorded_ns_) {
+            // Simulation clock jumped backward (e.g., respawn/launch without explicit clear):
+            // reset ring so findNearestLogicalIndex's monotonic timestamp invariant never breaks.
+            clear();
+        } else if ((snap.sim_time_ns - last_recorded_ns_) < capture_interval_ns_) {
+            return false;
+        }
     }
     record(snap);
     return true;

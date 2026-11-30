@@ -39,9 +39,12 @@ for l3_id in 0 1; do
       siblings+=("$cpu_num")
     fi
   done
-  IFS=$'\n' primaries=($(sort -n <<<"${primaries[*]:-}"))
-  IFS=$'\n' siblings=($(sort -n <<<"${siblings[*]:-}"))
-  unset IFS
+  if ((${#primaries[@]} > 0)); then
+    mapfile -t primaries < <(printf '%s\n' "${primaries[@]}" | sort -n)
+  fi
+  if ((${#siblings[@]} > 0)); then
+    mapfile -t siblings < <(printf '%s\n' "${siblings[@]}" | sort -n)
+  fi
   echo "  CCD${l3_id} (L3=${l3_id}) -> Primary Cores: [${primaries[*]:-none}] | SMT Siblings: [${siblings[*]:-none}]"
 done
 

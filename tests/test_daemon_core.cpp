@@ -95,6 +95,23 @@ void TestTopologyDiscoveryAndPinning() {
         CHECK(hil_cpus[0] != fw_cpus[0]);
         CHECK(fw_cpus[0] != jolt_cpus[0]);
         CHECK(hil_cpus[0] != jolt_cpus[0]);
+
+        // Verify MeshSdfWorkerPool never pulls in SMT siblings of hard-realtime Cores 8/9/10
+        auto find_core_idx = [&](uint32_t os_id) -> int64_t {
+            for (const auto& c : topo.all_cpus) {
+                if (c.os_id == os_id) return static_cast<int64_t>(c.core_idx);
+            }
+            return -1;
+        };
+        const int64_t c8  = find_core_idx(hil_cpus[0]);
+        const int64_t c9  = find_core_idx(fw_cpus[0]);
+        const int64_t c10 = find_core_idx(jolt_cpus[0]);
+        if (c8 >= 0 && c9 >= 0 && c10 >= 0 && topo.ccd1_smt0_physical_ids.size() >= 6) {
+            for (uint32_t p_cpu : pool_cpus) {
+                const int64_t pc = find_core_idx(p_cpu);
+                CHECK(pc != c8 && pc != c9 && pc != c10);
+            }
+        }
     }
 
     // Spawn worker thread, pin to MasterHilCore8, and verify OS actually schedules it on that exact CPU
@@ -484,6 +501,24 @@ void TestBlackboxRingAndAsyncWriter() {
         }
     }
     CHECK(crc_errors == 0u);
+
+    // 4C. Verify clean restart lifecycle of AsyncBlackboxWriter (stop -> restart -> flush)
+    {
+        fpv::daemon::AsyncBlackboxWriter bb;
+        CHECK(bb.initOwned(8192u));
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            CHECK(bb.startAsyncFileWriter(bbl_path, /*flush_interval_ms=*/1u));
+            fpv::daemon::BlackboxFrame8kHz f{};
+            f.loop_iteration = static_cast<uint32_t>(cycle + 1);
+            f.time_us        = static_cast<uint64_t>(cycle + 1) * 125ULL;
+            CHECK(bb.writeFrame8kHz(f));
+            bb.stopAsyncFileWriter();
+            CHECK(!bb.isAsyncRunning());
+        }
+        CHECK(bb.totalBytesFlushed() == 2ULL * sizeof(fpv::daemon::BlackboxFrame8kHz));
+        std::filesystem::remove(bbl_path);
+    }
+
     std::printf("  Blackbox 8 kHz async stream verified: %u frames (512 KiB, 32 ring wraps), 0 CRC errors\n", kNumFrames);
 }
 
@@ -541,7 +576,22 @@ void TestF9InstantRewind() {
     CHECK(rewind.recordIfDue(resumed));
     CHECK(rewind.count() == count_after_rewind + 1u);
     CHECK(rewind.latestSimTimeNs() == resumed.sim_time_ns);
-    std::printf("  F9 Rewind verified: rolled 2000 snaps (cap 1024), rewound -3.0s pre-chip, branched cleanly\n");
+
+    // Backward timestamp jump (e.g., Respawn resetting sim_time_ns to 0) auto-clears ring so binary search stays monotonic
+    fpv::daemon::RewindSnapshot respawn_snap{};
+    respawn_snap.sim_time_ns       = 5000000ULL;
+    respawn_snap.state.sim_time_ns = 5000000ULL;
+    respawn_snap.state.pos_world_m = {1.0, 2.0, 3.0};
+    CHECK(rewind.recordIfDue(respawn_snap));
+    CHECK(rewind.count() == 1u);
+    CHECK(rewind.oldestSimTimeNs() == 5000000ULL);
+    CHECK(rewind.latestSimTimeNs() == 5000000ULL);
+
+    fpv::daemon::RewindSnapshot post_respawn{};
+    CHECK(rewind.peekBackSeconds(1.0, post_respawn));
+    CHECK(post_respawn.sim_time_ns == 5000000ULL);
+    CHECK(std::fabs(post_respawn.state.pos_world_m.z - 3.0) < 1e-9);
+    std::printf("  F9 Rewind verified: rolled 2000 snaps (cap 1024), rewound -3.0s pre-chip, branched & respawn-reset cleanly\n");
 }
 
 // =============================================================================

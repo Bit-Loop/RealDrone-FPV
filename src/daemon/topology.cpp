@@ -546,9 +546,33 @@ std::vector<uint32_t> ResolveRoleCpuIds(Ccd1Role role, const CcdTopology& topo) 
         case Ccd1Role::MeshSdfWorkerPool: {
             std::vector<uint32_t> pool;
             if (primaries.size() >= 6) {
+                auto find_smt_sibling = [&](uint32_t primary_os_id, std::size_t fallback_idx) -> int64_t {
+                    uint32_t target_core = 0xFFFFFFFFu;
+                    uint32_t target_llc  = topo.ccd1_llc_index;
+                    for (const auto& c : topo.all_cpus) {
+                        if (c.os_id == primary_os_id) {
+                            target_core = c.core_idx;
+                            target_llc  = c.llc_idx;
+                            break;
+                        }
+                    }
+                    if (target_core != 0xFFFFFFFFu) {
+                        for (const auto& c : topo.all_cpus) {
+                            if (!c.is_primary && c.llc_idx == target_llc && c.core_idx == target_core &&
+                                c.os_id != primary_os_id) {
+                                return static_cast<int64_t>(c.os_id);
+                            }
+                        }
+                        return -1;
+                    }
+                    return (fallback_idx < siblings.size()) ? static_cast<int64_t>(siblings[fallback_idx]) : -1;
+                };
                 for (std::size_t i = 3; i <= 5; ++i) {
                     pool.push_back(primaries[i]);
-                    if (i < siblings.size()) pool.push_back(siblings[i]);
+                    const int64_t sib = find_smt_sibling(primaries[i], i);
+                    if (sib >= 0) {
+                        pool.push_back(static_cast<uint32_t>(sib));
+                    }
                 }
             } else {
                 // Fewer than 6 CCD1 cores: assign remaining upper cores cleanly
