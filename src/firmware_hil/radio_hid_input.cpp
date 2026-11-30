@@ -44,8 +44,8 @@ inline int16_t ReadLeS16(const uint8_t* p) noexcept {
 
 #if defined(__linux__) && !defined(REALDRONE_WITH_HIDAPI)
 // Minimal HID report descriptor scanner checking Usage Page 0x01 (Generic Desktop)
-// with Usage 0x04 (Joystick) or 0x05 (Game Pad).
-bool DescriptorIsJoystickOrGamepad(const uint8_t* desc, uint32_t size) noexcept {
+// with Usage 0x04 (Joystick — excluding 0x05 Game Pad which belongs to GamepadInput).
+bool DescriptorIsHidJoystick(const uint8_t* desc, uint32_t size) noexcept {
     bool in_generic_desktop = false;
     uint32_t i = 0;
     while (i < size) {
@@ -73,9 +73,9 @@ bool DescriptorIsJoystickOrGamepad(const uint8_t* desc, uint32_t size) noexcept 
         if (b_type == 1u && b_tag == 0u) {
             in_generic_desktop = (val == 0x01u);
         }
-        // Local item (type == 2), tag 0 = Usage
+        // Local item (type == 2), tag 0 = Usage (0x04 = Joystick only)
         if (b_type == 2u && b_tag == 0u && in_generic_desktop) {
-            if (val == 0x04u || val == 0x05u) {
+            if (val == 0x04u) {
                 return true;
             }
         }
@@ -97,6 +97,24 @@ bool IsKnownFpvRadioVidPid(uint16_t vid, uint16_t pid) noexcept {
     if (vid == 0x0483u && pid == 0x572Au) return true;
     if (vid == 0x1209u && pid == 0x5740u) return true;
     return false;
+}
+
+bool IsKnownConsumerGamepadVid(uint16_t vid) noexcept {
+    switch (vid) {
+        case 0x045Eu: // Microsoft (Xbox 360 / One / Series)
+        case 0x054Cu: // Sony (DualShock 4 / DualSense / Edge)
+        case 0x057Eu: // Nintendo (Switch Pro / Joy-Con)
+        case 0x2DC8u: // 8BitDo
+        case 0x28DEu: // Valve (Steam Controller / Steam Deck)
+        case 0x046Du: // Logitech (F310/F710 gamepads & gaming mice)
+        case 0x0E6Fu: // PDP Xbox controllers
+        case 0x20D6u: // PowerA controllers
+        case 0x0F0Du: // Hori controllers
+        case 0x1532u: // Razer
+            return true;
+        default:
+            return false;
+    }
 }
 
 uint16_t NormalizedToCrsf11Bit(float norm) noexcept {
@@ -126,6 +144,9 @@ float Crsf11BitToNormalized(uint16_t crsf) noexcept {
 }
 
 float ApplyChannelCalibration(float raw_val, const ChannelCalibration& cal) noexcept {
+    if (!std::isfinite(raw_val)) {
+        return 0.0f;
+    }
     float norm = 0.0f;
     if (raw_val >= cal.raw_center) {
         const float hi_span = std::max(cal.raw_max - cal.raw_center, 1e-6f);
@@ -202,14 +223,27 @@ bool ParseRadioHidReport(const uint8_t*  report,
             // (high 5 bits zero), whereas offset 0 interprets button bytes into axis 0/1.
             bool buttons_first = false;
             if (plen >= 19u) {
-                bool valid_at_3 = true;
-                bool valid_at_0 = true;
+                bool     valid_at_3     = true;
+                bool     valid_at_0     = true;
+                uint32_t mid_like_at_3  = 0u;
+                uint32_t mid_like_at_0  = 0u;
                 for (uint32_t a = 0; a < 8u; ++a) {
-                    if (ReadLe16(payload + 3u + a * 2u) > 2048u) valid_at_3 = false;
-                    if (ReadLe16(payload + a * 2u) > 2048u) valid_at_0 = false;
+                    const uint16_t v3 = ReadLe16(payload + 3u + a * 2u);
+                    const uint16_t v0 = ReadLe16(payload + a * 2u);
+                    if (v3 > 2048u) valid_at_3 = false;
+                    if (v0 > 2048u) valid_at_0 = false;
+                    if (v3 >= 64u && v3 <= 2047u) ++mid_like_at_3;
+                    if (v0 >= 64u && v0 <= 2047u) ++mid_like_at_0;
                 }
-                // Classic EdgeTX/OpenTX defaults to buttons-first when valid_at_3 and !valid_at_0
-                buttons_first = (valid_at_3 && !valid_at_0);
+                if (valid_at_3 && !valid_at_0) {
+                    buttons_first = true;
+                } else if (!valid_at_3 && valid_at_0) {
+                    buttons_first = false;
+                } else if (valid_at_3 && valid_at_0) {
+                    // When all axes sit near 1024 (0x0400), shifted reads produce tiny values (0..7);
+                    // classic EdgeTX/OpenTX is buttons-first unless offset 0 clearly holds real sticks.
+                    buttons_first = (mid_like_at_3 >= mid_like_at_0);
+                }
             }
 
             const uint8_t* axes_ptr = buttons_first ? (payload + 3u) : payload;
@@ -319,7 +353,9 @@ bool RadioHidInput::Open(uint16_t preferred_vid, uint16_t preferred_pid) {
             const bool exact_match = (preferred_vid != 0u && cur->vendor_id == preferred_vid &&
                                       (preferred_pid == 0u || cur->product_id == preferred_pid));
             const bool known_radio = IsKnownFpvRadioVidPid(cur->vendor_id, cur->product_id);
-            const bool is_joystick = (cur->usage_page == 0x01u && (cur->usage == 0x04u || cur->usage == 0x05u));
+            const bool is_joystick = (preferred_vid == 0u) &&
+                                     (cur->usage_page == 0x01u && cur->usage == 0x04u) &&
+                                     !IsKnownConsumerGamepadVid(cur->vendor_id);
             if (exact_match || known_radio) {
                 chosen = cur;
                 break;
@@ -380,14 +416,14 @@ bool RadioHidInput::Open(uint16_t preferred_vid, uint16_t preferred_pid) {
             const bool known_radio = IsKnownFpvRadioVidPid(vid, pid);
 
             bool is_joystick = false;
-            if (!exact_match && !known_radio && preferred_vid == 0u) {
+            if (!exact_match && !known_radio && preferred_vid == 0u && !IsKnownConsumerGamepadVid(vid)) {
                 int rdesc_size = 0;
                 if (ioctl(fd, HIDIOCGRDESCSIZE, &rdesc_size) >= 0 && rdesc_size > 0 &&
                     rdesc_size <= HID_MAX_DESCRIPTOR_SIZE) {
                     struct hidraw_report_descriptor rdesc {};
                     rdesc.size = static_cast<uint32_t>(rdesc_size);
                     if (ioctl(fd, HIDIOCGRDESC, &rdesc) >= 0) {
-                        is_joystick = DescriptorIsJoystickOrGamepad(rdesc.value, rdesc.size);
+                        is_joystick = DescriptorIsHidJoystick(rdesc.value, rdesc.size);
                     }
                 }
             }
@@ -523,7 +559,14 @@ bool RadioHidInput::PollOnce() {
         while (true) {
             uint8_t tmp[64]{};
             const int n = hid_read(dev, tmp, sizeof(tmp));
-            if (n <= 0) break;
+            if (n == 0) break;
+            if (n < 0) {
+                is_open_.store(false, std::memory_order_release);
+                RadioSnapshot disconn = ReadSnapshot();
+                disconn.connected     = false;
+                PublishSnapshot(disconn);
+                return false;
+            }
             std::memcpy(buf, tmp, static_cast<size_t>(n));
             last_len = n;
         }
@@ -534,9 +577,19 @@ bool RadioHidInput::PollOnce() {
         while (true) {
             uint8_t tmp[64]{};
             const ssize_t n = read(hidraw_fd_, tmp, sizeof(tmp));
-            if (n <= 0) break;
-            std::memcpy(buf, tmp, static_cast<size_t>(n));
-            last_len = static_cast<int>(n);
+            if (n > 0) {
+                std::memcpy(buf, tmp, static_cast<size_t>(n));
+                last_len = static_cast<int>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            // Real disconnect / ENODEV
+            is_open_.store(false, std::memory_order_release);
+            RadioSnapshot disconn = ReadSnapshot();
+            disconn.connected     = false;
+            PublishSnapshot(disconn);
+            return false;
         }
     }
 #elif defined(_WIN32)
@@ -628,7 +681,8 @@ void RadioHidInput::PublishRawChannels(const float raw[kRadioNumChannels], uint6
 
 void RadioHidInput::PublishSnapshot(const RadioSnapshot& snap) noexcept {
     const uint64_t s = seq_.load(std::memory_order_relaxed);
-    seq_.store(s + 1u, std::memory_order_release); // odd: writer active
+    seq_.store(s + 1u, std::memory_order_relaxed); // odd: writer active
+    std::atomic_thread_fence(std::memory_order_release);
     snapshot_ = snap;
     seq_.store(s + 2u, std::memory_order_release); // even: stable
 }

@@ -139,6 +139,28 @@ const FpvFirmwareVTable* SimitlAdapter::BindAndGetVTable() noexcept {
     return &vtable_;
 }
 
+float SimitlAdapter::EvalActualRateDps(float stick_norm,
+                                       float center_sensitivity_dps,
+                                       float max_rate_dps,
+                                       float expo) noexcept {
+    if (!std::isfinite(stick_norm)) return 0.0f;
+    const float x     = std::clamp(stick_norm, -1.0f, 1.0f);
+    const float ax    = std::fabs(x);
+    const float e     = std::clamp(std::isfinite(expo) ? expo : 0.0f, 0.0f, 1.0f);
+    const float max_r = std::max(0.0f, std::isfinite(max_rate_dps) ? max_rate_dps : 0.0f);
+    const float cen_r = std::clamp(std::isfinite(center_sensitivity_dps) ? center_sensitivity_dps : 0.0f,
+                                   0.0f, max_r);
+    // Exact Betaflight Actual Rates (src/main/fc/rc.c: applyActualRates):
+    //   expof = |x| * (x^5 * expo + x * (1 - expo))
+    //   rate  = x * center_sens + (max_rate - center_sens) * expof
+    // Guarantees: rate'(0) == center_sens, rate(+-1) == +-max_rate, odd & strictly monotonic.
+    const float x2    = x * x;
+    const float x5    = x2 * x2 * x;
+    const float expof = ax * (x5 * e + x * (1.0f - e));
+    const float move  = std::max(0.0f, max_r - cen_r);
+    return x * cen_r + move * expof;
+}
+
 const char* SimitlAdapter::GetSimitl8kHzPatchText() noexcept {
     return kSimitl8kHzPatchText;
 }
@@ -166,14 +188,26 @@ void SimitlAdapter::Init(const char* eeprom_path, FpvImuModel imu_model, FpvBlac
     std::memset(gyro_filt_dps_, 0, sizeof(gyro_filt_dps_));
     std::memset(acc_g_, 0, sizeof(acc_g_));
     std::memset(rc_target_norm_, 0, sizeof(rc_target_norm_));
+    rc_target_3d_thr_   = 0.0f;
     std::memset(prev_setpoint_, 0, sizeof(prev_setpoint_));
+    std::memset(sp_lpf_, 0, sizeof(sp_lpf_));
+    thr_lpf_            = 0.0f;
     std::memset(pid_i_, 0, sizeof(pid_i_));
     std::memset(prev_gyro_d_, 0, sizeof(prev_gyro_d_));
     std::memset(dterm_filt_, 0, sizeof(dterm_filt_));
+    q_att_              = Quatd::Identity();
+    att_initialized_    = false;
+    prev_armed_         = false;
+    prev_angle_mode_    = false;
+    prev_mode_3d_       = false;
+    prev_mix_saturated_ = false;
+    est_roll_deg_       = 0.0f;
+    est_pitch_deg_      = 0.0f;
 
     for (int i = 0; i < 4; ++i) {
         rc_pt3_[i].Reset(0.0f);
     }
+    rc_pt3_3d_thr_.Reset(0.0f);
     for (int ax = 0; ax < 3; ++ax) {
         for (int m = 0; m < 4; ++m) {
             rpm_notches_[ax][m].Reset();
@@ -232,26 +266,27 @@ void SimitlAdapter::InjectImuSample(const float gyro_dps[3],
                                     float       ibat_a,
                                     const float erpm[4]) {
     if (gyro_dps) {
-        gyro_raw_dps_[0] = gyro_dps[0];
-        gyro_raw_dps_[1] = gyro_dps[1];
-        gyro_raw_dps_[2] = gyro_dps[2];
+        for (int ax = 0; ax < 3; ++ax) {
+            gyro_raw_dps_[ax] = std::isfinite(gyro_dps[ax]) ? gyro_dps[ax] : 0.0f;
+        }
     }
     if (acc_g) {
-        acc_g_[0] = acc_g[0];
-        acc_g_[1] = acc_g[1];
-        acc_g_[2] = acc_g[2];
+        for (int ax = 0; ax < 3; ++ax) {
+            acc_g_[ax] = std::isfinite(acc_g[ax]) ? acc_g[ax] : 0.0f;
+        }
     }
-    vbat_sag_v_ = vbat_sag_v;
-    vbat_ocv_v_ = vbat_ocv_v;
-    ibat_a_     = ibat_a;
+    vbat_sag_v_ = std::isfinite(vbat_sag_v) ? vbat_sag_v : vbat_sag_v_;
+    vbat_ocv_v_ = std::isfinite(vbat_ocv_v) ? vbat_ocv_v : vbat_ocv_v_;
+    ibat_a_     = std::isfinite(ibat_a) ? ibat_a : 0.0f;
 
     const float sample_hz = (stats_.imu_model == FPV_IMU_BMI270_3P2KHZ) ? 3200.0f : 8000.0f;
     const float pole_pairs = static_cast<float>(std::max(1u, cfg_.motor_pole_pairs));
     if (erpm) {
         for (int m = 0; m < 4; ++m) {
-            stats_.last_erpm[m]     = erpm[m];
-            // Betaflight RPM filter converts eRPM -> mechanical Hz = eRPM / (60 * pole_pairs)
-            const float fund_hz     = std::max(0.0f, erpm[m]) / (60.0f * pole_pairs);
+            const float erpm_abs    = std::isfinite(erpm[m]) ? std::fabs(erpm[m]) : 0.0f;
+            stats_.last_erpm[m]     = erpm_abs;
+            // Betaflight RPM filter converts eRPM -> mechanical Hz = |eRPM| / (60 * pole_pairs)
+            const float fund_hz     = erpm_abs / (60.0f * pole_pairs);
             stats_.last_notch_hz[m] = fund_hz;
             if (cfg_.enable_rpm_notch && fund_hz >= 80.0f && fund_hz <= 0.45f * sample_hz) {
                 for (int ax = 0; ax < 3; ++ax) {
@@ -328,8 +363,16 @@ void SimitlAdapter::DeliverCrsfFrame(const FpvCrsfPacket* pkt, bool dropped) {
 
     float norm_ch[16]{};
     for (int i = 0; i < 16; ++i) {
+        const uint16_t raw     = std::clamp<uint16_t>(pkt->ch_11bit[i], FPV_CRSF_CHANNEL_MIN, FPV_CRSF_CHANNEL_MAX);
         stats_.last_crsf_ch[i] = pkt->ch_11bit[i];
-        norm_ch[i]             = FpvCrsf11BitToNorm(pkt->ch_11bit[i]);
+        // Exact Betaflight CRSF center-992 mapping so centered sticks (992) map to exact 0.0f
+        if (raw >= FPV_CRSF_CHANNEL_MID) {
+            norm_ch[i] = static_cast<float>(raw - FPV_CRSF_CHANNEL_MID) /
+                         static_cast<float>(FPV_CRSF_CHANNEL_MAX - FPV_CRSF_CHANNEL_MID);
+        } else {
+            norm_ch[i] = -static_cast<float>(FPV_CRSF_CHANNEL_MID - raw) /
+                         static_cast<float>(FPV_CRSF_CHANNEL_MID - FPV_CRSF_CHANNEL_MIN);
+        }
     }
 
     rc_target_norm_[0] = norm_ch[0];                                         // Roll [-1..+1]
@@ -405,82 +448,255 @@ void SimitlAdapter::RunSchedulerTick(float out_motor_throttle_0_1[4]) {
     }
     const float smoothed_3d_thr = rc_pt3_3d_thr_.Step(rc_target_3d_thr_, a_rc);
 
-    // Complementary roll/pitch attitude estimate for ANGLE self-leveling mode
+    // 3D Mahony Quaternion Complementary AHRS for LEVEL/ANGLE self-leveling mode:
+    //   - Integrates full 3D body angular rates in SO(3) (zero roll/pitch windup during ACRO flips
+    //     or 3D inverted flight, exact yaw-tilt cross-coupling).
+    //   - Smoothly gates accelerometer gravity correction around 1g so freefall / high-G punches
+    //     cannot corrupt the horizon estimate.
     {
-        const float acc_norm = std::sqrt(acc_g_[0] * acc_g_[0] + acc_g_[1] * acc_g_[1] + acc_g_[2] * acc_g_[2]);
-        est_roll_deg_  += gyro_filt_dps_[0] * dt_s;
-        est_pitch_deg_ += gyro_filt_dps_[1] * dt_s;
-        if (acc_norm > 0.35f && acc_norm < 2.5f) {
-            constexpr float kRad2Deg = 180.0f / kPiF;
-            const float acc_roll_deg  = std::atan2(acc_g_[1], acc_g_[2]) * kRad2Deg;
-            const float acc_pitch_deg = std::atan2(-acc_g_[0], std::hypot(acc_g_[1], acc_g_[2])) * kRad2Deg;
-            const float alpha_att     = std::clamp(dt_s / (0.35f + dt_s), 0.0f, 0.05f);
-            est_roll_deg_  += alpha_att * (acc_roll_deg - est_roll_deg_);
-            est_pitch_deg_ += alpha_att * (acc_pitch_deg - est_pitch_deg_);
+        constexpr double kDeg2RadD = kPi / 180.0;
+        constexpr double kRad2DegD = 180.0 / kPi;
+        const double     dt_d      = static_cast<double>(dt_us) * 1e-6;
+        const float      acc_norm  = std::sqrt(acc_g_[0] * acc_g_[0] + acc_g_[1] * acc_g_[1] + acc_g_[2] * acc_g_[2]);
+        const bool       acc_valid = (acc_norm > 0.35f && acc_norm < 2.5f);
+
+        if (!att_initialized_ && acc_valid) {
+            // Immediate tilt lock from first valid accelerometer sample (Ry(pitch) * Rx(roll))
+            const double roll0  = std::atan2(static_cast<double>(acc_g_[1]), static_cast<double>(acc_g_[2]));
+            const double pitch0 = std::atan2(-static_cast<double>(acc_g_[0]),
+                                             std::hypot(static_cast<double>(acc_g_[1]),
+                                                        static_cast<double>(acc_g_[2])));
+            const Quatd qy{std::cos(0.5 * pitch0), 0.0, std::sin(0.5 * pitch0), 0.0};
+            const Quatd qx{std::cos(0.5 * roll0), std::sin(0.5 * roll0), 0.0, 0.0};
+            q_att_           = (qy * qx).normalized();
+            att_initialized_ = true;
+        } else {
+            Vec3d w_corr{static_cast<double>(gyro_filt_dps_[0]) * kDeg2RadD,
+                         static_cast<double>(gyro_filt_dps_[1]) * kDeg2RadD,
+                         static_cast<double>(gyro_filt_dps_[2]) * kDeg2RadD};
+
+            if (acc_valid) {
+                const double inv_n = 1.0 / static_cast<double>(acc_norm);
+                const Vec3d  a_meas{static_cast<double>(acc_g_[0]) * inv_n,
+                                    static_cast<double>(acc_g_[1]) * inv_n,
+                                    static_cast<double>(acc_g_[2]) * inv_n};
+                const Vec3d  v_est = q_att_.rotateInverse(Vec3d{0.0, 0.0, 1.0});
+                Vec3d        err   = a_meas.cross(v_est);
+                if (a_meas.dot(v_est) < -0.99) {
+                    // Break unstable exact-180 deg inverted singularity smoothly along roll axis
+                    err = {1.0, 0.0, 0.0};
+                }
+                const double dev       = std::fabs(static_cast<double>(acc_norm) - 1.0);
+                const double acc_trust = std::clamp(1.0 - dev / 0.75, 0.0, 1.0);
+                const double kp_att    = (!stats_.armed ? 8.0 : 2.5) * acc_trust;
+                w_corr += err * kp_att;
+            }
+
+            const double w_mag = w_corr.length();
+            const double angle = w_mag * dt_d;
+            if (angle > 1e-12 && w_mag > 1e-12) {
+                const Vec3d  axis = w_corr / w_mag;
+                const double half = 0.5 * angle;
+                const double s    = std::sin(half);
+                const Quatd  dq{std::cos(half), axis.x * s, axis.y * s, axis.z * s};
+                q_att_ = (q_att_ * dq).normalized();
+            }
         }
+
+        const Vec3d v_up    = q_att_.rotateInverse(Vec3d{0.0, 0.0, 1.0});
+        est_roll_deg_       = static_cast<float>(std::atan2(v_up.y, v_up.z) * kRad2DegD);
+        est_pitch_deg_      = static_cast<float>(std::atan2(-v_up.x, std::hypot(v_up.y, v_up.z)) * kRad2DegD);
+        stats_.est_roll_deg  = est_roll_deg_;
+        stats_.est_pitch_deg = est_pitch_deg_;
     }
 
-    // 3. Betaflight-style Acro/Angle PIDF + Quad-X Mixer
+    // 3. Betaflight-Grade Acro / Angle / 3D PIDF + Actual Rates + I-Term Relax + TPA + Anti-Gravity + Airmode
+    const float eff_thr_now = stats_.mode_3d_active
+                                  ? std::clamp(std::fabs(smoothed_3d_thr), 0.0f, 1.0f)
+                                  : std::clamp(smoothed[2], 0.0f, 1.0f);
+
     if (!stats_.armed || stats_.failsafe_active) {
         for (int ax = 0; ax < 3; ++ax) {
-            pid_i_[ax]        = 0.0f;
-            dterm_filt_[ax]   = 0.0f;
-            prev_gyro_d_[ax]  = gyro_filt_dps_[ax];
-            prev_setpoint_[ax] = 0.0f;
+            pid_i_[ax]                   = 0.0f;
+            dterm_filt_[ax]              = 0.0f;
+            prev_gyro_d_[ax]             = gyro_filt_dps_[ax];
+            prev_setpoint_[ax]           = 0.0f;
+            sp_lpf_[ax]                  = 0.0f;
+            stats_.last_setpoint_dps[ax] = 0.0f;
+            stats_.last_pid_out[ax]      = 0.0f;
+            stats_.last_pid_i[ax]        = 0.0f;
+            stats_.last_iterm_relax[ax]  = 1.0f;
         }
+        thr_lpf_                      = eff_thr_now;
+        prev_armed_                   = false;
+        prev_angle_mode_              = stats_.angle_mode_active;
+        prev_mode_3d_                 = stats_.mode_3d_active;
+        prev_mix_saturated_           = false;
+        stats_.last_tpa_factor        = 1.0f;
+        stats_.last_anti_gravity_gain = 1.0f;
+        stats_.airmode_desat_active   = false;
         for (int m = 0; m < 4; ++m) {
             stats_.last_motors[m] = 0.0f;
         }
     } else {
-        const float rc_d  = 1.0f / (kTwoPiF * std::max(10.0f, cfg_.dterm_lpf_hz));
-        const float a_d   = dt_s / (rc_d + dt_s);
+        const bool just_armed    = !prev_armed_;
+        const bool mode_switched = (stats_.angle_mode_active != prev_angle_mode_) ||
+                                   (stats_.mode_3d_active != prev_mode_3d_);
+        if (just_armed || mode_switched) {
+            // Prevent I-term kick, D/FF transient spike, or false Anti-Gravity trigger on arm/mode switch
+            for (int ax = 0; ax < 3; ++ax) {
+                pid_i_[ax]       = 0.0f;
+                dterm_filt_[ax]  = 0.0f;
+                prev_gyro_d_[ax] = gyro_filt_dps_[ax];
+            }
+            thr_lpf_            = eff_thr_now;
+            prev_mix_saturated_ = false;
+        }
+
+        // 3a. TPA (Throttle PID Attenuation) above tpa_breakpoint (default 65% throttle)
+        float tpa_factor = 1.0f;
+        if (cfg_.enable_tpa && eff_thr_now > cfg_.tpa_breakpoint) {
+            const float span = std::max(1.0f - cfg_.tpa_breakpoint, 1e-4f);
+            const float frac = std::clamp((eff_thr_now - cfg_.tpa_breakpoint) / span, 0.0f, 1.0f);
+            tpa_factor       = std::clamp(1.0f - std::clamp(cfg_.tpa_rate, 0.0f, 0.90f) * frac, 0.10f, 1.0f);
+        }
+        stats_.last_tpa_factor = tpa_factor;
+
+        // 3b. Anti-Gravity: brief I-gain boost on rapid throttle punch/chop
+        const float rc_ag = 1.0f / (kTwoPiF * std::max(1.0f, cfg_.anti_gravity_cutoff_hz));
+        const float a_ag  = dt_s / (rc_ag + dt_s);
+        thr_lpf_ += a_ag * (eff_thr_now - thr_lpf_);
+        float ag_gain = 1.0f;
+        if (cfg_.enable_anti_gravity && !just_armed && !mode_switched) {
+            const float thr_accel = std::fabs(eff_thr_now - thr_lpf_);
+            const float ag_norm   = std::clamp(thr_accel * 4.0f, 0.0f, 1.0f);
+            ag_gain               = 1.0f + std::max(0.0f, cfg_.anti_gravity_gain) * ag_norm;
+        }
+        stats_.last_anti_gravity_gain = ag_gain;
+
+        const float rc_d      = 1.0f / (kTwoPiF * std::max(10.0f, cfg_.dterm_lpf_hz));
+        const float a_d       = dt_s / (rc_d + dt_s);
+        const float rc_itr    = 1.0f / (kTwoPiF * std::max(1.0f, cfg_.iterm_relax_cutoff_hz));
+        const float a_itr     = dt_s / (rc_itr + dt_s);
         const float sticks[3] = {smoothed[0], smoothed[1], smoothed[3]};
         float       pid_out[3]{};
 
         for (int ax = 0; ax < 3; ++ax) {
-            float sp = sticks[ax] * cfg_.max_rate_dps[ax];
+            // Betaflight Actual Rates (or linear fallback if disabled)
+            float sp = cfg_.enable_actual_rates
+                           ? EvalActualRateDps(sticks[ax], cfg_.center_sensitivity_dps[ax],
+                                               cfg_.max_rate_dps[ax], cfg_.rate_expo[ax])
+                           : (sticks[ax] * cfg_.max_rate_dps[ax]);
             if (stats_.angle_mode_active && ax < 2) {
-                const float target_deg = sticks[ax] * 55.0f;
+                const float target_deg = sticks[ax] * cfg_.angle_max_deg;
                 const float est_deg    = (ax == 0) ? est_roll_deg_ : est_pitch_deg_;
-                sp = std::clamp((target_deg - est_deg) * 5.0f, -cfg_.max_rate_dps[ax], cfg_.max_rate_dps[ax]);
+                sp = std::clamp((target_deg - est_deg) * cfg_.angle_strength,
+                                -cfg_.max_rate_dps[ax], cfg_.max_rate_dps[ax]);
             }
-            const float err     = sp - gyro_filt_dps_[ax];
-            const float d_gyro  = (gyro_filt_dps_[ax] - prev_gyro_d_[ax]) / std::max(dt_s, 1e-6f);
-            const float d_sp    = (sp - prev_setpoint_[ax]) / std::max(dt_s, 1e-6f);
-            prev_gyro_d_[ax]    = gyro_filt_dps_[ax];
-            prev_setpoint_[ax]  = sp;
+            if (just_armed || mode_switched) {
+                prev_setpoint_[ax] = sp;
+                sp_lpf_[ax]        = sp;
+            }
+
+            // 3c. I-Term Relax: attenuate I accumulation during rapid stick snaps (> 40 deg/s HPF)
+            sp_lpf_[ax] += a_itr * (sp - sp_lpf_[ax]);
+            float relax_factor = 1.0f;
+            if (cfg_.enable_iterm_relax && cfg_.iterm_relax_threshold_dps > 1e-3f) {
+                const float sp_hpf = std::fabs(sp - sp_lpf_[ax]);
+                relax_factor       = std::clamp(1.0f - sp_hpf / cfg_.iterm_relax_threshold_dps, 0.0f, 1.0f);
+            }
+
+            const float err    = sp - gyro_filt_dps_[ax];
+            const float d_gyro = (gyro_filt_dps_[ax] - prev_gyro_d_[ax]) / std::max(dt_s, 1e-6f);
+            const float d_sp   = (sp - prev_setpoint_[ax]) / std::max(dt_s, 1e-6f);
+            prev_gyro_d_[ax]   = gyro_filt_dps_[ax];
+            prev_setpoint_[ax] = sp;
 
             dterm_filt_[ax] += a_d * (d_gyro - dterm_filt_[ax]);
-            pid_i_[ax]       = std::clamp(pid_i_[ax] + err * cfg_.ki[ax] * dt_s, -0.35f, 0.35f);
 
-            const float p_term  = cfg_.kp[ax] * err;
-            const float d_term  = -cfg_.kd[ax] * dterm_filt_[ax];
+            // Anti-windup: freeze I growth in saturated direction if mixer saturated on prior tick
+            const bool windup_blocked = prev_mix_saturated_ && ((err * pid_i_[ax]) > 0.0f);
+            if (!windup_blocked) {
+                const float i_delta = err * cfg_.ki[ax] * ag_gain * relax_factor * dt_s;
+                pid_i_[ax]          = std::clamp(pid_i_[ax] + i_delta, -0.35f, 0.35f);
+            }
+
+            const float p_term  = (cfg_.kp[ax] * tpa_factor) * err;
+            const float d_term  = -(cfg_.kd[ax] * tpa_factor) * dterm_filt_[ax];
             const float ff_term = cfg_.kff[ax] * d_sp;
             pid_out[ax]         = std::clamp(p_term + pid_i_[ax] + d_term + ff_term, -0.55f, 0.55f);
+
+            stats_.last_setpoint_dps[ax] = sp;
+            stats_.last_pid_out[ax]      = pid_out[ax];
+            stats_.last_pid_i[ax]        = pid_i_[ax];
+            stats_.last_iterm_relax[ax]  = relax_factor;
         }
+
+        // 3d. Betaflight Quad-X Mixer + Airmode Dynamic Desaturation (Normal [idle, 1] & 3D [-1, +1])
+        //     M0=RR, M1=FR, M2=RL, M3=FL; FLU roll/pitch/yaw signs are invariant under 3D reverse spin.
+        const float yaw_mix = cfg_.yaw_motors_reversed ? -pid_out[2] : pid_out[2];
+        float       mix[4]  = {
+            -pid_out[0] + pid_out[1] - yaw_mix,
+            -pid_out[0] - pid_out[1] + yaw_mix,
+            +pid_out[0] + pid_out[1] + yaw_mix,
+            +pid_out[0] - pid_out[1] - yaw_mix
+        };
+
+        auto apply_airmode_mixer = [&](float thr_base, float lo, float hi) noexcept {
+            float       mix_min     = std::min({mix[0], mix[1], mix[2], mix[3]});
+            float       mix_max     = std::max({mix[0], mix[1], mix[2], mix[3]});
+            const float mix_range   = mix_max - mix_min;
+            const float avail_range = std::max(hi - lo, 1e-4f);
+            bool        desat_used  = false;
+            bool        saturated   = false;
+            float       thr_eff     = thr_base;
+
+            if (cfg_.enable_airmode) {
+                if (mix_range > avail_range) {
+                    const float scale = avail_range / mix_range;
+                    for (int m = 0; m < 4; ++m) mix[m] *= scale;
+                    mix_min *= scale;
+                    mix_max *= scale;
+                    thr_eff    = lo - mix_min;
+                    desat_used = true;
+                    saturated  = true;
+                } else if (thr_eff + mix_min < lo) {
+                    thr_eff    = lo - mix_min;
+                    desat_used = true;
+                } else if (thr_eff + mix_max > hi) {
+                    thr_eff    = hi - mix_max;
+                    desat_used = true;
+                }
+            } else {
+                saturated = (thr_eff + mix_min < lo) || (thr_eff + mix_max > hi);
+            }
+
+            stats_.airmode_desat_active = desat_used;
+            prev_mix_saturated_         = saturated;
+            for (int m = 0; m < 4; ++m) {
+                stats_.last_motors[m] = std::clamp(thr_eff + mix[m], lo, hi);
+            }
+        };
 
         const float idle = cfg_.motor_idle_0_1;
         if (stats_.mode_3d_active) {
-            // Bidirectional 3D mixer: center deadband -> +/-idle, up = +thrust, down = reverse spin
-            float thr_3d = 0.0f;
-            if (smoothed_3d_thr > 0.03f) {
-                thr_3d = idle + (1.0f - idle) * ((smoothed_3d_thr - 0.03f) / 0.97f);
-            } else if (smoothed_3d_thr < -0.03f) {
-                thr_3d = -idle - (1.0f - idle) * ((-smoothed_3d_thr - 0.03f) / 0.97f);
+            // Bidirectional 3D throttle with clean symmetric center deadband [-db, +db] -> 0
+            const float db     = std::clamp(cfg_.deadband_3d, 0.0f, 0.25f);
+            float       thr_3d = 0.0f;
+            if (smoothed_3d_thr > db) {
+                thr_3d = idle + (1.0f - idle) * ((smoothed_3d_thr - db) / std::max(1.0f - db, 1e-4f));
+            } else if (smoothed_3d_thr < -db) {
+                thr_3d = -idle - (1.0f - idle) * ((-smoothed_3d_thr - db) / std::max(1.0f - db, 1e-4f));
             }
-            // Roll/Pitch/Yaw signs remain invariant under reverse spin in FLU Quad-X
-            stats_.last_motors[0] = std::clamp(thr_3d - pid_out[0] + pid_out[1] - pid_out[2], -1.0f, 1.0f);
-            stats_.last_motors[1] = std::clamp(thr_3d - pid_out[0] - pid_out[1] + pid_out[2], -1.0f, 1.0f);
-            stats_.last_motors[2] = std::clamp(thr_3d + pid_out[0] + pid_out[1] + pid_out[2], -1.0f, 1.0f);
-            stats_.last_motors[3] = std::clamp(thr_3d + pid_out[0] - pid_out[1] - pid_out[2], -1.0f, 1.0f);
+            apply_airmode_mixer(thr_3d, -1.0f, 1.0f);
         } else {
             const float thr = idle + (1.0f - idle) * std::clamp(smoothed[2], 0.0f, 1.0f);
-            // Betaflight Quad-X mixer: M0=RR, M1=FR, M2=RL, M3=FL
-            stats_.last_motors[0] = std::clamp(thr - pid_out[0] + pid_out[1] - pid_out[2], idle, 1.0f);
-            stats_.last_motors[1] = std::clamp(thr - pid_out[0] - pid_out[1] + pid_out[2], idle, 1.0f);
-            stats_.last_motors[2] = std::clamp(thr + pid_out[0] + pid_out[1] + pid_out[2], idle, 1.0f);
-            stats_.last_motors[3] = std::clamp(thr + pid_out[0] - pid_out[1] - pid_out[2], idle, 1.0f);
+            apply_airmode_mixer(thr, idle, 1.0f);
         }
+
+        prev_armed_      = true;
+        prev_angle_mode_ = stats_.angle_mode_active;
+        prev_mode_3d_    = stats_.mode_3d_active;
     }
 #endif
 
@@ -536,7 +752,13 @@ void SimitlAdapter::WriteBlackboxFrame() {
 
     uint16_t mot_q[4];
     for (int m = 0; m < 4; ++m) {
-        mot_q[m] = static_cast<uint16_t>(1000 + std::lround(std::clamp(stats_.last_motors[m], 0.0f, 1.0f) * 1000.0f));
+        if (stats_.mode_3d_active) {
+            mot_q[m] = static_cast<uint16_t>(
+                1500 + std::lround(std::clamp(stats_.last_motors[m], -1.0f, 1.0f) * 500.0f));
+        } else {
+            mot_q[m] = static_cast<uint16_t>(
+                1000 + std::lround(std::clamp(stats_.last_motors[m], 0.0f, 1.0f) * 1000.0f));
+        }
     }
     std::memcpy(frame + 15, mot_q, 8u);
 

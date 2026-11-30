@@ -13,16 +13,19 @@
 //   7. RadioHidInput 16-channel EdgeTX HID parsing, calibration, deadband & 11-bit CRSF [172..1811]
 //   8. Portable C11 Quicksilver SITL shim mapping all 12 AUX channels state.aux[0..11] & Blackbox ring
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "collision_world/jolt_world_cache.h"
 #include "collision_world/sdf_brick_compiler.h"
+#include "firmware_hil/gamepad_input.h"
 #include "firmware_hil/multirate_scheduler.h"
 #include "firmware_hil/quicksilver_sitl_shim.h"
 #include "firmware_hil/radio_hid_input.h"
@@ -744,6 +747,709 @@ void TestQuicksilverSitlShimAll12AuxAndBlackbox() {
                 motors[0]);
 }
 
+FpvCrsfPacket MakeTestCrsf(float roll,
+                           float pitch,
+                           float thr_norm,
+                           float yaw,
+                           bool  armed,
+                           bool  angle_mode = false,
+                           bool  mode_3d    = false) {
+    FpvCrsfPacket pkt{};
+    for (uint32_t c = 0; c < FPV_CRSF_CHANNEL_COUNT; ++c) {
+        pkt.ch_11bit[c] = FPV_CRSF_CHANNEL_MID;
+    }
+    pkt.ch_11bit[0] = fpv::hil::NormalizedToCrsf11Bit(roll);
+    pkt.ch_11bit[1] = fpv::hil::NormalizedToCrsf11Bit(pitch);
+    pkt.ch_11bit[2] = fpv::hil::NormalizedToCrsf11Bit(thr_norm);
+    pkt.ch_11bit[3] = fpv::hil::NormalizedToCrsf11Bit(yaw);
+    pkt.ch_11bit[4] = armed ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;
+    pkt.ch_11bit[5] = angle_mode ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;
+    pkt.ch_11bit[6] = mode_3d ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;
+    pkt.ch_11bit[7] = FPV_CRSF_CHANNEL_MIN;
+    pkt.lq_percent  = 100u;
+    pkt.rf_mode     = 9u;
+    pkt.rssi_dbm    = -50;
+    pkt.snr_db      = 12;
+    pkt.tx_power_mw = 100u;
+    return pkt;
+}
+
+void StepSimitlTicks(fpv::hil::SimitlAdapter& fc,
+                     const FpvCrsfPacket&     pkt,
+                     const float              gyro[3],
+                     const float              acc[3],
+                     int                      ticks,
+                     float                    out_motors[4]) {
+    const float erpm[4] = {120000.0f, 120000.0f, 120000.0f, 120000.0f};
+    for (int t = 0; t < ticks; ++t) {
+        if ((t % 16) == 0) {
+            fc.DeliverCrsfFrame(&pkt, false); // 500 Hz CRSF @ 8 kHz PID loop
+        }
+        fc.AdvanceClockUs(125ULL);
+        fc.InjectImuSample(gyro, acc, 22.8f, 23.4f, 15.0f, erpm);
+        fc.RunSchedulerTick(out_motors);
+    }
+}
+
+void TestBetaflightActualRatesAirmodeItermRelaxTpaAntiGravity() {
+    std::printf("[TEST] 9. Betaflight Actual Rates, Airmode 0%%/100%% desat, I-Term Relax, TPA & Anti-Gravity...\n");
+
+    // A. Betaflight Actual Rates curve properties (180/180/160 center, 670/670/520 max, 0.55 expo)
+    EXPECT_NEAR(fpv::hil::SimitlAdapter::EvalActualRateDps(0.0f, 180.0f, 670.0f, 0.55f), 0.0f, 1e-5f);
+    EXPECT_NEAR(fpv::hil::SimitlAdapter::EvalActualRateDps(1.0f, 180.0f, 670.0f, 0.55f), 670.0f, 1e-3f);
+    EXPECT_NEAR(fpv::hil::SimitlAdapter::EvalActualRateDps(-1.0f, 180.0f, 670.0f, 0.55f), -670.0f, 1e-3f);
+    EXPECT_NEAR(fpv::hil::SimitlAdapter::EvalActualRateDps(1.0f, 160.0f, 520.0f, 0.55f), 520.0f, 1e-3f);
+    const float small_r = fpv::hil::SimitlAdapter::EvalActualRateDps(0.25f, 180.0f, 670.0f, 0.55f);
+    const float tiny_r  = fpv::hil::SimitlAdapter::EvalActualRateDps(0.01f, 180.0f, 670.0f, 0.55f);
+    EXPECT_TRUE(small_r > 50.0f && small_r < 70.0f);       // ~58.85 dps (smooth vs 167.5 linear)
+    EXPECT_NEAR(tiny_r / 0.01f, 180.0f, 3.0f);             // Exact center sensitivity slope ~180 dps
+    EXPECT_NEAR(fpv::hil::SimitlAdapter::EvalActualRateDps(-0.4f, 180.0f, 670.0f, 0.55f),
+                -fpv::hil::SimitlAdapter::EvalActualRateDps(0.4f, 180.0f, 670.0f, 0.55f), 1e-4f);
+
+    float prev_r = -1000.0f;
+    for (int i = -20; i <= 20; ++i) {
+        const float r = fpv::hil::SimitlAdapter::EvalActualRateDps(static_cast<float>(i) * 0.05f, 180.0f, 670.0f, 0.55f);
+        EXPECT_TRUE(r > prev_r);
+        prev_r = r;
+    }
+
+    // B. Betaflight Airmode 0%-throttle & 100%-throttle desaturation (normal unipolar + 3D)
+    const float zero_gyro[3] = {0.0f, 0.0f, 0.0f};
+    const float level_acc[3] = {0.0f, 0.0f, 1.0f};
+    {
+        fpv::hil::SimitlPidConfig cfg_air{};
+        cfg_air.enable_airmode = true;
+        fpv::hil::SimitlAdapter fc_air(cfg_air);
+        fc_air.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+
+        fpv::hil::SimitlPidConfig cfg_noair = cfg_air;
+        cfg_noair.enable_airmode            = false;
+        fpv::hil::SimitlAdapter fc_noair(cfg_noair);
+        fc_noair.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+
+        // 0% throttle (-1.0) with combined Roll + Pitch + Yaw demand during zero-G hangtime
+        const FpvCrsfPacket pkt_0thr = MakeTestCrsf(0.60f, 0.40f, -1.0f, 0.35f, true);
+        float m_air[4]{}, m_noair[4]{};
+        StepSimitlTicks(fc_air, pkt_0thr, zero_gyro, level_acc, 400, m_air);
+        StepSimitlTicks(fc_noair, pkt_0thr, zero_gyro, level_acc, 400, m_noair);
+
+        const auto& st_air = fc_air.GetStats();
+        EXPECT_TRUE(st_air.airmode_desat_active);
+        for (int m = 0; m < 4; ++m) {
+            EXPECT_TRUE(m_air[m] >= cfg_air.motor_idle_0_1 - 1e-5f && m_air[m] <= 1.0f + 1e-5f);
+        }
+        // Verify exact roll/pitch/yaw differential torque preserved with Airmode at 0% throttle!
+        const float roll_diff_air   = (m_air[2] + m_air[3]) - (m_air[0] + m_air[1]);
+        const float pitch_diff_air  = (m_air[0] + m_air[2]) - (m_air[1] + m_air[3]);
+        const float yaw_diff_air    = (m_air[1] + m_air[2]) - (m_air[0] + m_air[3]);
+        const float roll_diff_noair = (m_noair[2] + m_noair[3]) - (m_noair[0] + m_noair[1]);
+        EXPECT_NEAR(roll_diff_air, 4.0f * st_air.last_pid_out[0], 1e-4f);
+        EXPECT_NEAR(pitch_diff_air, 4.0f * st_air.last_pid_out[1], 1e-4f);
+        EXPECT_NEAR(yaw_diff_air, 4.0f * st_air.last_pid_out[2], 1e-4f);
+        EXPECT_TRUE(roll_diff_air > roll_diff_noair * 1.35f);
+
+        // 100% throttle (+1.0) with Roll demand -> Airmode pulls collective down to preserve differential
+        const FpvCrsfPacket pkt_100thr = MakeTestCrsf(0.55f, 0.0f, 1.0f, 0.0f, true);
+        StepSimitlTicks(fc_air, pkt_100thr, zero_gyro, level_acc, 400, m_air);
+        EXPECT_TRUE(fc_air.GetStats().airmode_desat_active);
+        const float roll_diff_hi = (m_air[2] + m_air[3]) - (m_air[0] + m_air[1]);
+        EXPECT_NEAR(roll_diff_hi, 4.0f * fc_air.GetStats().last_pid_out[0], 1e-4f);
+
+        // 3D mode at -100% full inverted punch -> Airmode pulls collective up from -1.0 rail
+        const FpvCrsfPacket pkt_3d_inv = MakeTestCrsf(0.55f, 0.0f, -1.0f, 0.0f, true, false, true);
+        StepSimitlTicks(fc_air, pkt_3d_inv, zero_gyro, level_acc, 400, m_air);
+        EXPECT_TRUE(fc_air.GetStats().mode_3d_active);
+        EXPECT_TRUE(fc_air.GetStats().airmode_desat_active);
+        const float roll_diff_3d = (m_air[2] + m_air[3]) - (m_air[0] + m_air[1]);
+        EXPECT_NEAR(roll_diff_3d, 4.0f * fc_air.GetStats().last_pid_out[0], 1e-4f);
+    }
+
+    // C. I-Term Relax: rapid stick snap (> 40 deg/s HPF) suppresses I-term windup cleanly
+    {
+        fpv::hil::SimitlPidConfig cfg_rel{};
+        cfg_rel.enable_iterm_relax = true;
+        fpv::hil::SimitlAdapter fc_rel(cfg_rel);
+        fc_rel.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+
+        fpv::hil::SimitlPidConfig cfg_norel = cfg_rel;
+        cfg_norel.enable_iterm_relax        = false;
+        fpv::hil::SimitlAdapter fc_norel(cfg_norel);
+        fc_norel.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+
+        float m_rel[4]{}, m_norel[4]{};
+        const FpvCrsfPacket pkt_idle = MakeTestCrsf(0.0f, 0.0f, -0.3f, 0.0f, true);
+        StepSimitlTicks(fc_rel, pkt_idle, zero_gyro, level_acc, 200, m_rel);
+        StepSimitlTicks(fc_norel, pkt_idle, zero_gyro, level_acc, 200, m_norel);
+
+        // Snap roll stick to +0.70 (~270 dps, non-saturated mixer) for 20 ms (160 ticks @ 8 kHz) while gyro lags at 0
+        const FpvCrsfPacket pkt_snap = MakeTestCrsf(0.70f, 0.0f, -0.2f, 0.0f, true);
+        float min_relax_seen         = 1.0f;
+        const float erpm[4]          = {120000.0f, 120000.0f, 120000.0f, 120000.0f};
+        for (int t = 0; t < 160; ++t) {
+            if ((t % 16) == 0) {
+                fc_rel.DeliverCrsfFrame(&pkt_snap, false);
+                fc_norel.DeliverCrsfFrame(&pkt_snap, false);
+            }
+            fc_rel.AdvanceClockUs(125ULL);
+            fc_rel.InjectImuSample(zero_gyro, level_acc, 22.8f, 23.4f, 15.0f, erpm);
+            fc_rel.RunSchedulerTick(m_rel);
+            fc_norel.AdvanceClockUs(125ULL);
+            fc_norel.InjectImuSample(zero_gyro, level_acc, 22.8f, 23.4f, 15.0f, erpm);
+            fc_norel.RunSchedulerTick(m_norel);
+            min_relax_seen = std::min(min_relax_seen, fc_rel.GetStats().last_iterm_relax[0]);
+        }
+        EXPECT_TRUE(min_relax_seen < 0.05f);
+        EXPECT_TRUE(std::fabs(fc_norel.GetStats().last_pid_i[0]) > 0.005f);
+        EXPECT_TRUE(std::fabs(fc_rel.GetStats().last_pid_i[0]) <
+                    std::fabs(fc_norel.GetStats().last_pid_i[0]) * 0.35f);
+
+        // After stick holds steady for 160 ms, I-Term Relax recovers to ~1.0
+        StepSimitlTicks(fc_rel, pkt_snap, zero_gyro, level_acc, 1280, m_rel);
+        EXPECT_TRUE(fc_rel.GetStats().last_iterm_relax[0] > 0.95f);
+    }
+
+    // D. TPA (above 65% throttle) & Anti-Gravity (rapid throttle punch I-gain boost)
+    {
+        fpv::hil::SimitlPidConfig cfg{};
+        cfg.enable_iterm_relax = false; // Isolate TPA & Anti-Gravity cleanly
+        cfg.ki[0]              = 0.0020f;
+        fpv::hil::SimitlAdapter fc(cfg);
+        fc.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+
+        float m[4]{};
+        const float steady_gyro[3] = {-50.0f, 0.0f, 0.0f}; // Constant +50 dps roll error
+        const FpvCrsfPacket pkt_lo = MakeTestCrsf(0.0f, 0.0f, -0.60f, 0.0f, true); // 20% thr (< 65%)
+        StepSimitlTicks(fc, pkt_lo, steady_gyro, level_acc, 800, m);
+        EXPECT_NEAR(fc.GetStats().last_tpa_factor, 1.0f, 1e-4f);
+        EXPECT_NEAR(fc.GetStats().last_anti_gravity_gain, 1.0f, 0.08f);
+
+        // Sudden throttle punch 20% -> 100% (+1.0): triggers Anti-Gravity boost AND TPA attenuation
+        const FpvCrsfPacket pkt_hi  = MakeTestCrsf(0.0f, 0.0f, +1.0f, 0.0f, true);
+        const float         erpm[4] = {120000.0f, 120000.0f, 120000.0f, 120000.0f};
+        float max_ag_seen           = 1.0f;
+        for (int t = 0; t < 400; ++t) {
+            if ((t % 16) == 0) fc.DeliverCrsfFrame(&pkt_hi, false);
+            fc.AdvanceClockUs(125ULL);
+            fc.InjectImuSample(steady_gyro, level_acc, 22.8f, 23.4f, 15.0f, erpm);
+            fc.RunSchedulerTick(m);
+            max_ag_seen = std::max(max_ag_seen, fc.GetStats().last_anti_gravity_gain);
+        }
+        EXPECT_TRUE(max_ag_seen > 2.5f); // Brief Anti-Gravity I-gain boost on rapid punch
+        // Let throttle LPF & PT3 settle at 100% throttle (200 ms)
+        StepSimitlTicks(fc, pkt_hi, steady_gyro, level_acc, 1600, m);
+        EXPECT_NEAR(fc.GetStats().last_tpa_factor, 1.0f - cfg.tpa_rate, 0.02f);
+        EXPECT_TRUE(fc.GetStats().last_anti_gravity_gain < 1.15f); // Anti-Gravity decayed back to ~1.0
+    }
+
+    std::printf("  PASS: ActualRates(0.25=%.1f dps, 1.0=670 dps), Airmode 0%%/100%%/3D desat, I-Term Relax, TPA & AG\n",
+                small_r);
+}
+
+void TestLevelAcro3DModesAndAttitudeFilter() {
+    std::printf("[TEST] 10. LEVEL (+/-60 deg uprighting), ACRO 360-deg zero-windup & 3D Bidirectional symmetry...\n");
+
+    // A. LEVEL mode closed-loop uprighting from +60 deg roll and -60 deg pitch
+    for (int test_case = 0; test_case < 2; ++test_case) {
+        fpv::hil::SimitlAdapter fc;
+        fc.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+
+        const double init_rad = (test_case == 0) ? (60.0 * fpv::kPi / 180.0) : (-60.0 * fpv::kPi / 180.0);
+        fpv::Quatd   q_true = (test_case == 0)
+                                  ? fpv::Quatd{std::cos(0.5 * init_rad), std::sin(0.5 * init_rad), 0.0, 0.0}
+                                  : fpv::Quatd{std::cos(0.5 * init_rad), 0.0, std::sin(0.5 * init_rad), 0.0};
+        fpv::Vec3d   omega_b{0.0, 0.0, 0.0};
+
+        const FpvCrsfPacket pkt_level = MakeTestCrsf(0.0f, 0.0f, -0.4f, 0.0f, true, true, false);
+        float               motors[4]{};
+        const float         erpm[4] = {120000.0f, 120000.0f, 120000.0f, 120000.0f};
+        constexpr double    dt      = 125e-6;
+        constexpr double    kRad2Deg = 180.0 / fpv::kPi;
+
+        // First tick locks AHRS to +-60 deg tilt
+        const fpv::Vec3d g_b0    = q_true.rotateInverse({0.0, 0.0, 1.0});
+        const float      gyro0[3] = {0.0f, 0.0f, 0.0f};
+        const float      acc0[3]  = {static_cast<float>(g_b0.x), static_cast<float>(g_b0.y), static_cast<float>(g_b0.z)};
+        fc.DeliverCrsfFrame(&pkt_level, false);
+        fc.AdvanceClockUs(125ULL);
+        fc.InjectImuSample(gyro0, acc0, 22.8f, 23.4f, 12.0f, erpm);
+        fc.RunSchedulerTick(motors);
+
+        if (test_case == 0) {
+            EXPECT_NEAR(fc.GetStats().est_roll_deg, 60.0f, 1.0f);
+            EXPECT_TRUE(fc.GetStats().last_setpoint_dps[0] < -200.0f); // Strong negative roll rate to upright
+        } else {
+            EXPECT_NEAR(fc.GetStats().est_pitch_deg, -60.0f, 1.0f);
+            EXPECT_TRUE(fc.GetStats().last_setpoint_dps[1] > +200.0f); // Strong positive pitch rate to upright
+        }
+
+        // Run 0.75 s closed-loop simplified rigid-body attitude response
+        for (int t = 0; t < 6000; ++t) {
+            if ((t % 16) == 0) fc.DeliverCrsfFrame(&pkt_level, false);
+            const fpv::Vec3d g_b = q_true.rotateInverse({0.0, 0.0, 1.0});
+            const float gyro[3]  = {static_cast<float>(omega_b.x * kRad2Deg),
+                                    static_cast<float>(omega_b.y * kRad2Deg),
+                                    static_cast<float>(omega_b.z * kRad2Deg)};
+            const float acc[3]   = {static_cast<float>(g_b.x), static_cast<float>(g_b.y), static_cast<float>(g_b.z)};
+            fc.AdvanceClockUs(125ULL);
+            fc.InjectImuSample(gyro, acc, 22.8f, 23.4f, 12.0f, erpm);
+            fc.RunSchedulerTick(motors);
+
+            // Realistic 5.1" Quad-X torque authority (~180 rad/s^2 per unit diff):
+            // Roll = (M2+M3)-(M0+M1), Pitch = (M0+M2)-(M1+M3)
+            const double tau_r = 180.0 * static_cast<double>((motors[2] + motors[3]) - (motors[0] + motors[1]));
+            const double tau_p = 180.0 * static_cast<double>((motors[0] + motors[2]) - (motors[1] + motors[3]));
+            omega_b.x += (tau_r - 4.0 * omega_b.x) * dt;
+            omega_b.y += (tau_p - 4.0 * omega_b.y) * dt;
+            const fpv::Quatd dq{1.0, 0.5 * omega_b.x * dt, 0.5 * omega_b.y * dt, 0.5 * omega_b.z * dt};
+            q_true = (q_true * dq).normalized();
+        }
+        const fpv::Vec3d up_final = q_true.rotate({0.0, 0.0, 1.0});
+        EXPECT_TRUE(up_final.z > 0.999); // Uprighted to within < 2.5 deg of vertical!
+        EXPECT_NEAR(fc.GetStats().est_roll_deg, 0.0f, 3.0f);
+        EXPECT_NEAR(fc.GetStats().est_pitch_deg, 0.0f, 3.0f);
+    }
+
+    // B. ACRO 360-deg zero-G barrel roll -> zero attitude windup + clean LEVEL <-> ACRO <-> 3D transitions
+    {
+        fpv::hil::SimitlAdapter fc;
+        fc.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+        float m[4]{};
+        const float zero_g[3] = {0.0f, 0.0f, 0.0f};
+        const float acc_1g[3] = {0.0f, 0.0f, 1.0f};
+        const float roll_360[3] = {360.0f, 0.0f, 0.0f};
+
+        const FpvCrsfPacket pkt_acro = MakeTestCrsf(0.0f, 0.0f, -0.5f, 0.0f, true, false, false);
+        StepSimitlTicks(fc, pkt_acro, zero_g, acc_1g, 16, m);
+        // Full 360 deg roll in 1.0 s during 0G hangtime (acc = 0)
+        StepSimitlTicks(fc, pkt_acro, roll_360, zero_g, 8000, m);
+        EXPECT_NEAR(fc.GetStats().est_roll_deg, 0.0f, 3.0f); // Zero windup (NOT +360 deg!)
+
+        // Switch ACRO -> LEVEL -> 3D -> LEVEL: verify mode flags & zero I-term carryover spike
+        const FpvCrsfPacket pkt_lvl = MakeTestCrsf(0.0f, 0.0f, -0.4f, 0.0f, true, true, false);
+        StepSimitlTicks(fc, pkt_lvl, zero_g, acc_1g, 200, m);
+        EXPECT_TRUE(fc.GetStats().angle_mode_active && !fc.GetStats().mode_3d_active);
+        EXPECT_TRUE(std::fabs(fc.GetStats().last_pid_i[0]) < 0.02f);
+
+        const FpvCrsfPacket pkt_3d_sw = MakeTestCrsf(0.0f, 0.0f, 0.0f, 0.0f, true, false, true);
+        StepSimitlTicks(fc, pkt_3d_sw, zero_g, acc_1g, 16, m);
+        EXPECT_TRUE(fc.GetStats().mode_3d_active && !fc.GetStats().angle_mode_active);
+        EXPECT_TRUE(std::fabs(fc.GetStats().last_pid_i[0]) < 0.005f);
+
+        // 3D mode (AUX3 high): center deadband [-0.03..+0.03] -> exact 0.0, symmetric upright/inverted thrust
+        fpv::hil::SimitlAdapter fc_3d;
+        fc_3d.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+        for (float thr_db : {-0.025f, 0.0f, +0.015f, +0.025f}) {
+            const FpvCrsfPacket pkt_3d_db = MakeTestCrsf(0.0f, 0.0f, thr_db, 0.0f, true, false, true);
+            StepSimitlTicks(fc_3d, pkt_3d_db, zero_g, acc_1g, 400, m);
+            EXPECT_TRUE(fc_3d.GetStats().mode_3d_active && !fc_3d.GetStats().angle_mode_active);
+            for (int i = 0; i < 4; ++i) EXPECT_NEAR(m[i], 0.0f, 1e-6f);
+        }
+
+        float m_pos[4]{}, m_neg[4]{};
+        const FpvCrsfPacket pkt_3d_pos = MakeTestCrsf(0.0f, 0.0f, +0.60f, 0.0f, true, false, true);
+        const FpvCrsfPacket pkt_3d_neg = MakeTestCrsf(0.0f, 0.0f, -0.60f, 0.0f, true, false, true);
+        StepSimitlTicks(fc_3d, pkt_3d_pos, zero_g, acc_1g, 800, m_pos);
+        StepSimitlTicks(fc_3d, pkt_3d_neg, zero_g, acc_1g, 800, m_neg);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_TRUE(m_pos[i] > 0.5f);
+            EXPECT_NEAR(m_neg[i], -m_pos[i], 0.005f);
+        }
+
+        // Verify symmetric differential authority upright (+0.5) vs inverted (-0.5) under identical stick input
+        fpv::hil::SimitlAdapter fc_up, fc_inv;
+        fc_up.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+        fc_inv.Init(nullptr, FPV_IMU_ICM42688P_8KHZ, nullptr);
+        const FpvCrsfPacket pkt_up  = MakeTestCrsf(0.45f, -0.35f, +0.50f, 0.30f, true, false, true);
+        const FpvCrsfPacket pkt_inv = MakeTestCrsf(0.45f, -0.35f, -0.50f, 0.30f, true, false, true);
+        StepSimitlTicks(fc_up, pkt_up, zero_g, acc_1g, 600, m_pos);
+        StepSimitlTicks(fc_inv, pkt_inv, zero_g, acc_1g, 600, m_neg);
+        EXPECT_NEAR((m_pos[2] + m_pos[3]) - (m_pos[0] + m_pos[1]),
+                    (m_neg[2] + m_neg[3]) - (m_neg[0] + m_neg[1]), 1e-3f);
+        EXPECT_NEAR((m_pos[0] + m_pos[2]) - (m_pos[1] + m_pos[3]),
+                    (m_neg[0] + m_neg[2]) - (m_neg[1] + m_neg[3]), 1e-3f);
+        EXPECT_NEAR((m_pos[1] + m_pos[2]) - (m_pos[0] + m_pos[3]),
+                    (m_neg[1] + m_neg[2]) - (m_neg[0] + m_neg[3]), 1e-3f);
+    }
+
+    std::printf("  PASS: LEVEL uprighted from +-60 deg, ACRO 360-deg 0-windup, 3D deadband & inverted symmetry\n");
+}
+
+void TestGamepadDeviceFilteringHoverCurveAndModeCycling() {
+    std::printf("[TEST] 11. Gamepad device filtering, 5.1in hover calibration, FLU signs & LEVEL->ACRO->3D...\n");
+
+    // A. Device name rejection & acceptance
+    EXPECT_TRUE(!fpv::hil::IsLikelyGamepadDeviceName(""));
+    EXPECT_TRUE(!fpv::hil::IsLikelyGamepadDeviceName("E-Signal ABKO A660 Mouse"));
+    EXPECT_TRUE(!fpv::hil::IsLikelyGamepadDeviceName("Logitech USB Optical Mouse"));
+    EXPECT_TRUE(!fpv::hil::IsLikelyGamepadDeviceName("Razer DeathAdder V3 Pro"));
+    EXPECT_TRUE(!fpv::hil::IsLikelyGamepadDeviceName("Sony Interactive Entertainment DualSense Wireless Controller Touchpad"));
+    EXPECT_TRUE(!fpv::hil::IsLikelyGamepadDeviceName("Sony Interactive Entertainment Wireless Controller Motion Sensors"));
+    EXPECT_TRUE(!fpv::hil::IsLikelyGamepadDeviceName("Nintendo Switch Pro Controller IMU"));
+    EXPECT_TRUE(!fpv::hil::IsLikelyGamepadDeviceName("AT Translated Set 2 keyboard"));
+
+    EXPECT_TRUE(fpv::hil::IsLikelyGamepadDeviceName("Microsoft X-Box 360 pad"));
+    EXPECT_TRUE(fpv::hil::IsLikelyGamepadDeviceName("Xbox Wireless Controller"));
+    EXPECT_TRUE(fpv::hil::IsLikelyGamepadDeviceName("Sony Interactive Entertainment DualSense Wireless Controller"));
+    EXPECT_TRUE(fpv::hil::IsLikelyGamepadDeviceName("8BitDo Pro 2"));
+    EXPECT_TRUE(fpv::hil::IsLikelyGamepadDeviceName("8BitDo Ultimate Wireless Controller"));
+    EXPECT_TRUE(fpv::hil::IsLikelyGamepadDeviceName("Nintendo Switch Pro Controller"));
+    EXPECT_TRUE(fpv::hil::IsLikelyGamepadDeviceName("Logitech Gamepad F310"));
+
+    // Consumer gamepad VIDs must NOT be hijacked by RadioHidInput generic joystick fallback
+    EXPECT_TRUE(fpv::hil::IsKnownConsumerGamepadVid(0x045Eu)); // Microsoft Xbox
+    EXPECT_TRUE(fpv::hil::IsKnownConsumerGamepadVid(0x054Cu)); // Sony DualSense
+    EXPECT_TRUE(fpv::hil::IsKnownConsumerGamepadVid(0x057Eu)); // Nintendo Switch Pro
+    EXPECT_TRUE(fpv::hil::IsKnownConsumerGamepadVid(0x2DC8u)); // 8BitDo
+    EXPECT_TRUE(!fpv::hil::IsKnownConsumerGamepadVid(0x1209u)); // EdgeTX / OpenTX
+
+    // Verify 19-byte classic centered EdgeTX HID report ([3B buttons=0][8x uint16=1024]) parses cleanly
+    uint8_t edgetx19[19]{};
+    for (int a = 0; a < 8; ++a) {
+        edgetx19[3 + a * 2]     = 0x00u;
+        edgetx19[3 + a * 2 + 1] = 0x04u; // 1024 little-endian
+    }
+    float parsed_raw[fpv::hil::kRadioNumChannels]{};
+    EXPECT_TRUE(fpv::hil::ParseRadioHidReport(edgetx19, sizeof(edgetx19), fpv::hil::HidReportFormat::AutoDetect, parsed_raw));
+    for (int a = 0; a < 8; ++a) {
+        EXPECT_NEAR(parsed_raw[a], 1024.0f, 1e-4f);
+    }
+
+    // B. Neutral 5.1" 6S hover throttle calibration (~24.4% motor duty, NOT old 38%/41.4%!)
+    const fpv::hil::GamepadConfig cfg{};
+    const float center_thr_norm = fpv::hil::MapGamepadThrottle(0.0f, cfg.throttle_mode, cfg.hover_norm);
+    const float stick_01        = 0.5f * (center_thr_norm + 1.0f);
+    const float motor_hover_01  = 0.055f + (1.0f - 0.055f) * stick_01;
+    EXPECT_TRUE(motor_hover_01 >= 0.22f && motor_hover_01 <= 0.28f);
+    EXPECT_NEAR(fpv::hil::ComputeGamepadHoverNorm(motor_hover_01, 0.055f), cfg.hover_norm, 1e-3f);
+    EXPECT_NEAR(fpv::hil::MapGamepadThrottle(-1.0f, cfg.throttle_mode, cfg.hover_norm), -1.0f, 1e-5f);
+    EXPECT_NEAR(fpv::hil::MapGamepadThrottle(+1.0f, cfg.throttle_mode, cfg.hover_norm), +1.0f, 1e-5f);
+
+    // C. FLU stick signs, button edge detection & LEVEL -> ACRO -> 3D -> LEVEL cycling
+    fpv::hil::GamepadInput gp(cfg);
+    EXPECT_TRUE(gp.IsArmed());
+    EXPECT_TRUE(gp.FlightMode() == fpv::hil::GamepadFlightMode::Level);
+
+    float axes[6]    = {+0.8f, 0.0f, 0.0f, +0.8f, -0.8f, 0.0f}; // LX=+0.8 (right), LY=0, RX=+0.8 (right), RY=-0.8 (up)
+    bool  buttons[8] = {};
+    fpv::hil::GamepadPilotActions act{};
+    gp.ProcessSyntheticState(axes, 6, buttons, 8, &act);
+
+    float aetr[4]{};
+    gp.GetMappedAetr(aetr);
+    EXPECT_TRUE(aetr[0] > 0.5f);  // +Roll (right wing down)
+    EXPECT_TRUE(aetr[1] > 0.5f);  // +Pitch (nose down / pitch forward in FLU)
+    EXPECT_NEAR(aetr[2], cfg.hover_norm, 1e-4f);
+    EXPECT_TRUE(aetr[3] < -0.5f); // -Yaw (CW / yaw right in FLU)
+
+    // Cycle LEVEL -> ACRO on Y rising edge; holding Y must NOT re-trigger
+    buttons[3] = true;
+    gp.ProcessSyntheticState(axes, 6, buttons, 8, &act);
+    EXPECT_TRUE(act.mode_changed && act.active_mode == fpv::hil::GamepadFlightMode::Acro);
+    gp.ProcessSyntheticState(axes, 6, buttons, 8, &act);
+    EXPECT_TRUE(!act.mode_changed && gp.FlightMode() == fpv::hil::GamepadFlightMode::Acro);
+
+    // Release Y, press LB -> ACRO -> 3D (throttle center snaps to 0.0!)
+    buttons[3] = false;
+    gp.ProcessSyntheticState(axes, 6, buttons, 8, &act);
+    buttons[4] = true;
+    gp.ProcessSyntheticState(axes, 6, buttons, 8, &act);
+    EXPECT_TRUE(act.mode_changed && act.active_mode == fpv::hil::GamepadFlightMode::Mode3D);
+    gp.GetMappedAetr(aetr);
+    EXPECT_NEAR(aetr[2], 0.0f, 1e-5f); // 3D center deadband = 0.0
+
+    FpvCrsfPacket crsf{};
+    gp.FillCrsfPacket(&crsf);
+    EXPECT_TRUE(crsf.ch_11bit[4] == FPV_CRSF_CHANNEL_MAX); // AUX1 armed
+    EXPECT_TRUE(crsf.ch_11bit[5] == FPV_CRSF_CHANNEL_MIN); // AUX2 off in 3D
+    EXPECT_TRUE(crsf.ch_11bit[6] == FPV_CRSF_CHANNEL_MAX); // AUX3 on in 3D
+
+    // Release LB, press Y -> 3D -> LEVEL; test A arm toggle, B rewind edges, X respawn, RB overlay
+    buttons[4] = false;
+    gp.ProcessSyntheticState(axes, 6, buttons, 8, &act);
+    buttons[3] = true;
+    buttons[0] = true; // A: disarm
+    buttons[1] = true; // B: rewind down
+    buttons[2] = true; // X: respawn
+    buttons[5] = true; // RB: overlay
+    gp.ProcessSyntheticState(axes, 6, buttons, 8, &act);
+    EXPECT_TRUE(act.mode_changed && act.active_mode == fpv::hil::GamepadFlightMode::Level);
+    EXPECT_TRUE(act.arm_toggled && !gp.IsArmed());
+    EXPECT_TRUE(act.rewind_held && act.rewind_edge_down && !act.rewind_edge_up);
+    EXPECT_TRUE(act.respawn_pressed && act.overlay_pressed);
+
+    buttons[1] = false; // B released
+    gp.ProcessSyntheticState(axes, 6, buttons, 8, &act);
+    EXPECT_TRUE(!act.rewind_held && !act.rewind_edge_down && act.rewind_edge_up);
+    EXPECT_TRUE(!act.arm_toggled && !act.respawn_pressed && !act.overlay_pressed);
+
+    std::printf("  PASS: ABKO mouse rejected, Xbox/DualSense/8BitDo/Switch accepted, motor_hover=%.1f%%, mode cycle OK\n",
+                motor_hover_01 * 100.0f);
+}
+
+void TestJoltAirframeHullCcdTerrainHeightAndThreadSafety() {
+    std::printf("[TEST] 12. Jolt central airframe hull CCD (nose/belly bounce+torque), sloped terrain & MT stress...\n");
+
+    fpv::world::JoltWorldCache world(fpv::world::kDefaultLruBudgetBytes, 2048u);
+    fpv::world::ChunkGeometryDesc chunk{};
+    chunk.chunk_coord = {0, 0, 0};
+    chunk.version     = 1u;
+
+    // 1. Narrow concrete post directly in front of fuselage nose (x in [1.0, 1.4], y in [-0.025, +0.025]):
+    //    passes cleanly BETWEEN front props (hubs at y=+-0.080, R=0.06477 -> inner prop gap y in [-0.015, +0.015])
+    //    so nose-first collision MUST come from central airframe hull!
+    chunk.boxes.push_back({{1.20f, 0.0f, 1.5f}, {0.20f, 0.020f, 2.0f}, fpv::Quatd::Identity(),
+                           static_cast<uint8_t>(fpv::gpu::ItuMaterialId::Concrete)});
+
+    // 2. Sloped Z-up terrain heightfield: z(x, y) = 2.0 + 0.20*x + 0.10*y over x,y in [10..25]
+    fpv::world::WorldHeightField hf{};
+    hf.offset       = {10.0f, 10.0f, 2.0f};
+    hf.scale        = {1.0f, 1.0f, 1.0f};
+    hf.sample_count = 16u;
+    hf.heights.resize(16u * 16u);
+    for (uint32_t iy = 0u; iy < 16u; ++iy) {
+        for (uint32_t ix = 0u; ix < 16u; ++ix) {
+            hf.heights[iy * 16u + ix] = 0.20f * static_cast<float>(ix) + 0.10f * static_cast<float>(iy);
+        }
+    }
+    hf.itu_mat_id   = static_cast<uint8_t>(fpv::gpu::ItuMaterialId::MediumDryGround);
+    hf.z_up_terrain = true;
+    chunk.height_fields.push_back(std::move(hf));
+
+    // 3. Thin 2-triangle vertical wall at x = -5.0 m for high-speed swept tunneling test
+    chunk.triangles.push_back({{-5.0f, -2.0f, 0.0f}, {-5.0f, 2.0f, 0.0f}, {-5.0f, 2.0f, 4.0f}, 2u});
+    chunk.triangles.push_back({{-5.0f, -2.0f, 0.0f}, {-5.0f, 2.0f, 4.0f}, {-5.0f, -2.0f, 4.0f}, 2u});
+
+    EXPECT_TRUE(world.InsertOrUpdateChunk(chunk));
+
+    // A. Verify sloped terrain height query & upward surface normal
+    const auto th1 = world.QueryTerrainHeight(15.0f, 14.0f, 50.0f, 100.0f);
+    EXPECT_TRUE(th1.hit);
+    EXPECT_NEAR(th1.height_z_m, 2.0f + 0.20f * 5.0f + 0.10f * 4.0f, 0.03f); // 3.40 m exact
+    EXPECT_TRUE(th1.normal.z > 0.90f && th1.normal.x < -0.10f && th1.normal.y < -0.05f);
+    EXPECT_TRUE(th1.itu_mat_id == static_cast<uint8_t>(fpv::gpu::ItuMaterialId::MediumDryGround));
+
+    // B. Nose-first hull impact (pitched 40 deg forward FPV cruise -> front-top cage strikes post -> bounce + pitch torque!)
+    const fpv::SimPresetParams preset = fpv::MakePreset51InchFreestyle();
+    fpv::world::RotorSweepInput r_in{};
+    fpv::world::JoltWorldCache::PopulateRotorInputFromPreset(preset, r_in);
+    const double pitch40 = 40.0 * fpv::kPi / 180.0;
+    const fpv::Quatd q_p40{std::cos(0.5 * pitch40), 0.0, std::sin(0.5 * pitch40), 0.0};
+    r_in.pos_prev_world = {0.935, 0.0, 1.50};
+    r_in.pos_curr_world = {0.945, 0.0, 1.50}; // Front-top corner at x ~ 1.009 m -> penetrates post at x=1.00 m
+    r_in.quat_prev      = q_p40;
+    r_in.quat_curr      = q_p40;
+    r_in.vel_world      = {10.0, 0.0, 0.0};
+    fpv::BladeDamageState dmg{};
+    dmg.resetIntact(preset.rotor_radius_m);
+    const auto nose_res = world.SweepRotors32kHz(r_in, dmg);
+    EXPECT_TRUE(nose_res.any_hit && nose_res.hull_hit);
+    EXPECT_NEAR(nose_res.hull_contact_normal.x, -1.0f, 0.1f);
+    EXPECT_TRUE(nose_res.hull_impulse_world.x < -3.0f); // Genuine 680g bounce impulse!
+    EXPECT_TRUE(std::fabs(nose_res.hull_torque_world.y) > 0.05f); // Realistic pitching torque on pitched nose hit!
+
+    // C. Belly-first impact onto sloped terrain (rolled 15 deg -> upward +Z bounce + angular roll torque!)
+    fpv::world::AirframeHullSweepInput belly_in{};
+    fpv::world::JoltWorldCache::PopulateHullInputFromPreset(preset, belly_in);
+    const double roll15 = 15.0 * fpv::kPi / 180.0;
+    const fpv::Quatd q_r15{std::cos(0.5 * roll15), std::sin(0.5 * roll15), 0.0, 0.0};
+    const double gz = static_cast<double>(th1.height_z_m);
+    belly_in.pos_prev_world = {15.0, 14.0, gz + 0.045};
+    belly_in.pos_curr_world = {15.0, 14.0, gz + 0.020}; // Belly penetrates terrain slightly
+    belly_in.quat_prev      = q_r15;
+    belly_in.quat_curr      = q_r15;
+    belly_in.vel_world      = {2.0, 0.0, -6.0};
+    const auto belly_res = world.SweepAirframeHull32kHz(belly_in);
+    EXPECT_TRUE(belly_res.any_contact);
+    EXPECT_TRUE(belly_res.contact_normal_world.z > 0.90f);
+    EXPECT_TRUE(belly_res.total_impulse_world.z > 2.0f);          // Strong upward bounce off terrain
+    EXPECT_TRUE(belly_res.friction_impulse_world.x < -0.1f);      // Tangential skid friction opposes +X motion
+    EXPECT_TRUE(belly_res.total_torque_world.length() > 0.01f);   // Realistic angular impact torque
+
+    // D. High-speed swept tunneling test across thin 2-triangle wall at x = -5.0 m
+    fpv::world::AirframeHullSweepInput fast_in{};
+    fpv::world::JoltWorldCache::PopulateHullInputFromPreset(preset, fast_in);
+    fast_in.pos_prev_world = {-4.70, 0.0, 1.5};
+    fast_in.pos_curr_world = {-5.30, 0.0, 1.5}; // Jumps completely across x=-5.0 wall in one step
+    fast_in.vel_world      = {-30.0, 0.0, 0.0};
+    const auto fast_res = world.SweepAirframeHull32kHz(fast_in);
+    EXPECT_TRUE(fast_res.any_contact && fast_res.swept_hit);
+    EXPECT_TRUE(fast_res.total_impulse_world.x > 10.0f); // Rebounds back in +X direction
+
+    // E. RDR2 kChunkFlagAppend | kChunkFlagLookaheadHit deduplication + multi-threaded ASan/UBSan stress
+    fpv::shm::ShmCollisionChunkMsg dup_msg{};
+    dup_msg.chunk_coord_32m = {2, 0, 0};
+    dup_msg.flags           = fpv::shm::kChunkFlagAppend | fpv::shm::kChunkFlagLookaheadHit;
+    dup_msg.num_triangles   = 2u;
+    dup_msg.triangles[0]    = {{66.0f, 0.0f, 0.0f}, {67.0f, 0.0f, 0.0f}, {67.0f, 1.0f, 0.0f}, 7u, 1u, 0u};
+    dup_msg.triangles[1]    = {{66.0f, 0.0f, 0.0f}, {67.0f, 1.0f, 0.0f}, {66.0f, 1.0f, 0.0f}, 7u, 1u, 0u};
+    const uint64_t ins_before = world.GetStats().total_inserts;
+    for (uint32_t k = 0; k < 50u; ++k) {
+        dup_msg.chunk_version = k + 1u;
+        EXPECT_TRUE(world.IngestShmChunk(dup_msg));
+    }
+    const uint64_t ins_after = world.GetStats().total_inserts;
+    EXPECT_TRUE((ins_after - ins_before) == 1ULL); // 49 duplicate lookahead packets skipped cleanly!
+
+    std::atomic<bool> stop_mt{false};
+    std::atomic<uint32_t> mt_errors{0u};
+    std::thread reader_t([&]() {
+        fpv::BladeDamageState local_dmg{};
+        local_dmg.resetIntact(preset.rotor_radius_m);
+        for (int i = 0; i < 200; ++i) {
+            const auto h = world.QueryTerrainHeight(15.0f, 14.0f, 50.0f, 100.0f);
+            if (h.hit && !std::isfinite(h.height_z_m)) mt_errors.fetch_add(1u);
+            const auto hr = world.SweepAirframeHull32kHz(belly_in);
+            if (!std::isfinite(hr.total_impulse_world.z)) mt_errors.fetch_add(1u);
+        }
+        stop_mt.store(true, std::memory_order_release);
+    });
+    std::thread writer_t([&]() {
+        for (int i = 0; i < 60 && !stop_mt.load(std::memory_order_acquire); ++i) {
+            fpv::shm::ShmCollisionChunkMsg m{};
+            m.chunk_coord_32m = {3 + (i % 3), 0, 0};
+            m.flags           = ((i % 4) == 3) ? fpv::shm::kChunkFlagEvict : fpv::shm::kChunkFlagReplace;
+            m.chunk_version   = static_cast<uint64_t>(i + 1);
+            m.num_boxes       = 1u;
+            m.boxes[0]        = {{100.0f + static_cast<float>(i % 3) * 32.0f, 0.0f, 1.0f},
+                                 {1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, 1u, 0u, 0u};
+            world.IngestShmChunk(m);
+        }
+    });
+    reader_t.join();
+    writer_t.join();
+    EXPECT_TRUE(mt_errors.load() == 0u);
+
+    std::printf("  PASS: nose Jx=%.2f N*s Ty=%.3f, belly Jz=%.2f N*s, swept Jx=%.2f, slopeZ=%.2fm, dedup=1/50, MT OK\n",
+                nose_res.hull_impulse_world.x, nose_res.hull_torque_world.y,
+                belly_res.total_impulse_world.z, fast_res.total_impulse_world.x, th1.height_z_m);
+}
+
+void TestSdfCompilerAppendReplaceEvictAndLookaheadPatches() {
+    std::printf("[TEST] 13. SdfBrickCompiler Append/Replace/Evict, RDR2 lookahead dedup & shared-brick ownership...\n");
+
+    fpv::world::SdfCompilerConfig cfg{};
+    cfg.voxel_size_m        = 0.125f;
+    cfg.narrow_band_voxels  = 3.0f;
+    cfg.worker_threads      = 3u;
+    cfg.staging_ring_bricks = 4096u;
+    fpv::world::SdfBrickCompiler compiler(cfg);
+
+    // 1. Send RDR2 lookahead hit patch #1 at (2.0, 0.0, 0.0) in chunk {0,0,0}
+    fpv::shm::ShmCollisionChunkMsg p1{};
+    p1.chunk_coord_32m = {0, 0, 0};
+    p1.flags           = fpv::shm::kChunkFlagAppend | fpv::shm::kChunkFlagLookaheadHit;
+    p1.chunk_version   = 1u;
+    p1.num_triangles   = 2u;
+    p1.triangles[0]    = {{1.3f, -0.7f, 0.0f}, {2.7f, -0.7f, 0.0f}, {2.7f, 0.7f, 0.0f}, 7u, 1u, 0u};
+    p1.triangles[1]    = {{1.3f, -0.7f, 0.0f}, {2.7f, 0.7f, 0.0f}, {1.3f, 0.7f, 0.0f}, 7u, 1u, 0u};
+    EXPECT_TRUE(compiler.SubmitShmChunkAsync(p1) > 0ULL);
+
+    // 2. Send RDR2 lookahead hit patch #2 at (6.0, 0.0, 0.0) in the SAME chunk {0,0,0}
+    fpv::shm::ShmCollisionChunkMsg p2{};
+    p2.chunk_coord_32m = {0, 0, 0};
+    p2.flags           = fpv::shm::kChunkFlagAppend | fpv::shm::kChunkFlagLookaheadHit;
+    p2.chunk_version   = 2u;
+    p2.num_triangles   = 2u;
+    p2.triangles[0]    = {{5.3f, -0.7f, 0.0f}, {6.7f, -0.7f, 0.0f}, {6.7f, 0.7f, 0.0f}, 1u, 1u, 0u};
+    p2.triangles[1]    = {{5.3f, -0.7f, 0.0f}, {6.7f, 0.7f, 0.0f}, {5.3f, 0.7f, 0.0f}, 1u, 1u, 0u};
+    EXPECT_TRUE(compiler.SubmitShmChunkAsync(p2) > 0ULL);
+    compiler.WaitAllIdle();
+
+    // BOTH patches must exist simultaneously in the Morton hash table (Append must NOT wipe patch #1!)
+    {
+        const auto tbl = compiler.BuildHashTableSnapshot();
+        float sdf1 = 0.0f, sdf2 = 0.0f;
+        uint8_t mat1 = 0u, mat2 = 0u;
+        bool sol1 = false, sol2 = false;
+        EXPECT_TRUE(tbl.SampleVoxel({2.0625f, 0.0625f, -0.0625f}, sdf1, mat1, sol1));
+        EXPECT_TRUE(tbl.SampleVoxel({6.0625f, 0.0625f, -0.0625f}, sdf2, mat2, sol2));
+        EXPECT_TRUE(sol1 && sdf1 < 0.0f && mat1 == 7u);
+        EXPECT_TRUE(sol2 && sdf2 < 0.0f && mat2 == 1u);
+    }
+
+    // 3. Re-submit 40 duplicate copies of patch #1 -> deduplicated cleanly (0 extra jobs, 0 brick leak)
+    const auto stats_pre_dup = compiler.GetStats();
+    for (int k = 0; k < 40; ++k) {
+        p1.chunk_version = static_cast<uint64_t>(10 + k);
+        EXPECT_TRUE(compiler.SubmitShmChunkAsync(p1) == 0ULL);
+    }
+    compiler.WaitAllIdle();
+    const auto stats_post_dup = compiler.GetStats();
+    EXPECT_TRUE(stats_post_dup.jobs_submitted == stats_pre_dup.jobs_submitted);
+    EXPECT_TRUE(stats_post_dup.active_bricks == stats_pre_dup.active_bricks);
+
+    // 4. kChunkFlagReplace overwrites chunk {0,0,0} cleanly (old x=2 & x=6 patches gone, new box at x=12 present)
+    fpv::shm::ShmCollisionChunkMsg rep{};
+    rep.chunk_coord_32m = {0, 0, 0};
+    rep.flags           = fpv::shm::kChunkFlagReplace;
+    rep.chunk_version   = 100u;
+    rep.num_boxes       = 1u;
+    rep.boxes[0]        = {{12.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {0.0f, 0.0f, 0.0f, 1.0f}, 6u, 0u, 0u};
+    EXPECT_TRUE(compiler.SubmitShmChunkAsync(rep) > 0ULL);
+    compiler.WaitAllIdle();
+    {
+        const auto tbl = compiler.BuildHashTableSnapshot();
+        float sdf = 0.0f;
+        uint8_t mat = 0u;
+        bool sol = false;
+        EXPECT_TRUE(!tbl.SampleVoxel({2.0625f, 0.0625f, -0.0625f}, sdf, mat, sol)); // Old patch gone
+        EXPECT_TRUE(tbl.SampleVoxel({12.4375f, 0.4375f, 0.4375f}, sdf, mat, sol));
+        EXPECT_TRUE(sol && sdf < 0.0f && mat == 6u);
+    }
+
+    // 5. Cross-chunk shared boundary brick ownership: chunks {0,0,0} and {1,0,0} both overlap brick bx=32
+    fpv::shm::ShmCollisionChunkMsg b0{};
+    b0.chunk_coord_32m = {0, 0, 0};
+    b0.flags           = fpv::shm::kChunkFlagReplace;
+    b0.chunk_version   = 101u;
+    b0.num_boxes       = 1u;
+    b0.boxes[0]        = {{31.9f, 0.5f, 0.5f}, {0.3f, 0.5f, 0.5f}, {0.0f, 0.0f, 0.0f, 1.0f}, 1u, 0u, 0u};
+
+    fpv::shm::ShmCollisionChunkMsg b1{};
+    b1.chunk_coord_32m = {1, 0, 0};
+    b1.flags           = fpv::shm::kChunkFlagReplace;
+    b1.chunk_version   = 102u;
+    b1.num_boxes       = 1u;
+    b1.boxes[0]        = {{32.5f, 0.5f, 0.5f}, {0.3f, 0.5f, 0.5f}, {0.0f, 0.0f, 0.0f, 1.0f}, 6u, 0u, 0u};
+
+    compiler.SubmitShmChunkAsync(b0);
+    compiler.SubmitShmChunkAsync(b1);
+    compiler.WaitAllIdle();
+
+    // Evict chunk {0,0,0} via kChunkFlagEvict -> shared brick bx=32 MUST still retain chunk {1,0,0}'s metal box!
+    fpv::shm::ShmCollisionChunkMsg ev0{};
+    ev0.chunk_coord_32m = {0, 0, 0};
+    ev0.flags           = fpv::shm::kChunkFlagEvict;
+    compiler.SubmitShmChunkAsync(ev0);
+    compiler.WaitAllIdle();
+    {
+        const auto tbl = compiler.BuildHashTableSnapshot();
+        float sdf = 0.0f;
+        uint8_t mat = 0u;
+        bool sol = false;
+        EXPECT_TRUE(tbl.SampleVoxel({32.4375f, 0.4375f, 0.4375f}, sdf, mat, sol));
+        EXPECT_TRUE(sol && sdf < 0.0f && mat == 6u);
+    }
+
+    // Evict chunk {1,0,0} -> ZERO active bricks remaining (0 leaks!)
+    fpv::shm::ShmCollisionChunkMsg ev1{};
+    ev1.chunk_coord_32m = {1, 0, 0};
+    ev1.flags           = fpv::shm::kChunkFlagEvict;
+    compiler.SubmitShmChunkAsync(ev1);
+    compiler.WaitAllIdle();
+    EXPECT_TRUE(compiler.GetStats().active_bricks == 0u);
+
+    // 6. Async evict-during-compile race: submit bursts followed immediately by Evict -> 0 zombie bricks!
+    for (int burst = 0; burst < 10; ++burst) {
+        compiler.SubmitShmChunkAsync(b0);
+        compiler.SubmitShmChunkAsync(ev0);
+    }
+    compiler.WaitAllIdle();
+    EXPECT_TRUE(compiler.GetStats().active_bricks == 0u);
+
+    std::printf("  PASS: lookahead Append/dedup preserved both patches, Replace/Evict & shared-brick ownership clean (0 leaks)\n");
+}
+
 } // namespace
 
 int main() {
@@ -755,9 +1461,14 @@ int main() {
     TestAsyncElrs250And500HzJitterAndPacketLoss();
     TestRadioHidCalibrationAndCrsfQuantization();
     TestQuicksilverSitlShimAll12AuxAndBlackbox();
+    TestBetaflightActualRatesAirmodeItermRelaxTpaAntiGravity();
+    TestLevelAcro3DModesAndAttitudeFilter();
+    TestGamepadDeviceFilteringHoverCurveAndModeCycling();
+    TestJoltAirframeHullCcdTerrainHeightAndThreadSafety();
+    TestSdfCompilerAppendReplaceEvictAndLookaheadPatches();
 
     if (g_failures == 0) {
-        std::printf("\n=== ALL 8 WORLD & FIRMWARE HIL TESTS PASSED (0 failures) ===\n");
+        std::printf("\n=== ALL 13 WORLD & FIRMWARE HIL TESTS PASSED (0 failures) ===\n");
         return 0;
     }
     std::fprintf(stderr, "\n=== FAILED: %d assertion(s) failed ===\n", g_failures);

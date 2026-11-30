@@ -30,8 +30,42 @@ inline uint32_t NextPow2(uint32_t v) noexcept {
 }
 
 inline int32_t FloorDiv8(int32_t v) noexcept {
-    return (v >= 0) ? (v >> 3) : -(((-v) + 7) >> 3);
+    if (v >= 0) return v >> 3;
+    // UB-free negative floor division by 8 (safe even for INT32_MIN)
+    const uint32_t mag = static_cast<uint32_t>(-(v + 1));
+    return -static_cast<int32_t>((mag >> 3) + 1u);
 }
+
+inline bool IsFiniteVec3f(const Vec3f& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+inline bool IsFiniteQuatd(const Quatd& q) noexcept {
+    return std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
+}
+
+inline void MergeBricksCsgUnion(gpu::SdfMaterialBrick& dst, const gpu::SdfMaterialBrick& src) noexcept {
+    for (uint32_t off = 0u; off < 512u; ++off) {
+        const float d_dst = gpu::HalfBitsToFloat(dst.sdf_dist[off]);
+        const float d_src = gpu::HalfBitsToFloat(src.sdf_dist[off]);
+        const bool  s_dst = ((dst.solid_mask[off >> 6] >> (off & 63u)) & 1ULL) != 0ULL;
+        const bool  s_src = ((src.solid_mask[off >> 6] >> (off & 63u)) & 1ULL) != 0ULL;
+        if (std::isfinite(d_src) && (!std::isfinite(d_dst) || d_src < d_dst)) {
+            dst.sdf_dist[off] = src.sdf_dist[off];
+            if (src.itu_mat_id[off] != 0u) {
+                dst.itu_mat_id[off] = src.itu_mat_id[off];
+            }
+        }
+        if (s_src && !s_dst) {
+            dst.solid_mask[off >> 6] |= (1ULL << (off & 63u));
+            if (dst.itu_mat_id[off] == 0u && src.itu_mat_id[off] != 0u) {
+                dst.itu_mat_id[off] = src.itu_mat_id[off];
+            }
+        }
+    }
+}
+
+inline constexpr size_t kMaxLookaheadDedupKeysPerChunk = 1024u;
 
 struct Aabb3f {
     Vec3f min_p{std::numeric_limits<float>::max(),
@@ -214,6 +248,7 @@ public:
         };
 
         for (const auto& rt : raw_tris) {
+            if (!IsFiniteVec3f(rt.v0) || !IsFiniteVec3f(rt.v1) || !IsFiniteVec3f(rt.v2)) continue;
             const Vec3f e01 = rt.v1 - rt.v0;
             const Vec3f e02 = rt.v2 - rt.v0;
             const Vec3f cr  = e01.cross(e02);
@@ -340,11 +375,11 @@ public:
                 const float    dl    = nodes_[left].bounds.DistanceSqToPoint(p);
                 const float    dr    = nodes_[right].bounds.DistanceSqToPoint(p);
                 if (dl < dr) {
-                    if (dr <= best_d2) stack[sp++] = right;
-                    if (dl <= best_d2) stack[sp++] = left;
+                    if (dr <= best_d2 && sp < 64) stack[sp++] = right;
+                    if (dl <= best_d2 && sp < 64) stack[sp++] = left;
                 } else {
-                    if (dl <= best_d2) stack[sp++] = left;
-                    if (dr <= best_d2) stack[sp++] = right;
+                    if (dl <= best_d2 && sp < 64) stack[sp++] = left;
+                    if (dr <= best_d2 && sp < 64) stack[sp++] = right;
                 }
             }
         }
@@ -486,7 +521,11 @@ void MortonBrickHashTable::Build(std::vector<gpu::SdfMaterialBrick> bricks, floa
     bricks_.clear();
     bricks_.reserve(bricks.size());
     for (uint32_t idx : order) {
-        bricks_.push_back(bricks[idx]);
+        if (!bricks_.empty() && bricks_.back().world_brick_coord == bricks[idx].world_brick_coord) {
+            MergeBricksCsgUnion(bricks_.back(), bricks[idx]);
+        } else {
+            bricks_.push_back(bricks[idx]);
+        }
     }
 
     const uint32_t count = static_cast<uint32_t>(bricks_.size());
@@ -746,8 +785,10 @@ std::vector<gpu::SdfMaterialBrick> SdfBrickCompiler::CompileGeometryToBricks(con
     TriangleSdfBvh tri_bvh;
     tri_bvh.Build(desc.triangles);
 
-    // Precompute AABBs for all analytic boxes & overall active brick coordinate set
-    std::vector<Aabb3f> box_aabbs;
+    // Precompute AABBs for all valid analytic boxes & overall active brick coordinate set
+    std::vector<WorldBox> valid_boxes;
+    std::vector<Aabb3f>   box_aabbs;
+    valid_boxes.reserve(desc.boxes.size());
     box_aabbs.reserve(desc.boxes.size());
 
     struct BrickSetHash {
@@ -758,6 +799,7 @@ std::vector<gpu::SdfMaterialBrick> SdfBrickCompiler::CompileGeometryToBricks(con
     std::unordered_map<Vec3i, uint8_t, BrickSetHash> candidate_bricks;
 
     auto mark_aabb_bricks = [&](const Aabb3f& bb) {
+        if (!IsFiniteVec3f(bb.min_p) || !IsFiniteVec3f(bb.max_p)) return;
         const int32_t bx0 = static_cast<int32_t>(std::floor((bb.min_p.x - band_m) / brick_size));
         const int32_t by0 = static_cast<int32_t>(std::floor((bb.min_p.y - band_m) / brick_size));
         const int32_t bz0 = static_cast<int32_t>(std::floor((bb.min_p.z - band_m) / brick_size));
@@ -788,6 +830,7 @@ std::vector<gpu::SdfMaterialBrick> SdfBrickCompiler::CompileGeometryToBricks(con
             mark_aabb_bricks(root_bb);
         } else {
             for (const auto& t : desc.triangles) {
+                if (!IsFiniteVec3f(t.v0) || !IsFiniteVec3f(t.v1) || !IsFiniteVec3f(t.v2)) continue;
                 Aabb3f tb{};
                 tb.Expand(t.v0);
                 tb.Expand(t.v1);
@@ -798,19 +841,33 @@ std::vector<gpu::SdfMaterialBrick> SdfBrickCompiler::CompileGeometryToBricks(con
     }
 
     for (const auto& b : desc.boxes) {
-        const Aabb3f bb = ComputeOrientedBoxAabb(b);
+        if (!IsFiniteVec3f(b.center) || !IsFiniteVec3f(b.half_extents) || !IsFiniteQuatd(b.rotation)) continue;
+        if (b.half_extents.x <= 1e-4f || b.half_extents.y <= 1e-4f || b.half_extents.z <= 1e-4f) continue;
+        WorldBox clean_b = b;
+        clean_b.rotation = (b.rotation.normSq() > 1e-8) ? b.rotation.normalized() : Quatd::Identity();
+        const Aabb3f bb  = ComputeOrientedBoxAabb(clean_b);
+        valid_boxes.push_back(clean_b);
         box_aabbs.push_back(bb);
         mark_aabb_bricks(bb);
     }
 
     for (const auto& hf : desc.height_fields) {
-        if (hf.sample_count < 2u || !hf.z_up_terrain || hf.heights.empty()) continue;
-        float hmin = hf.heights[0];
-        float hmax = hf.heights[0];
+        if (hf.sample_count < 2u || !hf.z_up_terrain ||
+            hf.heights.size() < static_cast<size_t>(hf.sample_count) * hf.sample_count) {
+            continue;
+        }
+        if (!IsFiniteVec3f(hf.offset) || !IsFiniteVec3f(hf.scale) ||
+            hf.scale.x <= 1e-6f || hf.scale.y <= 1e-6f || hf.scale.z <= 1e-6f) {
+            continue;
+        }
+        float hmin = std::numeric_limits<float>::max();
+        float hmax = std::numeric_limits<float>::lowest();
         for (float h : hf.heights) {
+            if (!std::isfinite(h)) continue;
             hmin = std::min(hmin, h);
             hmax = std::max(hmax, h);
         }
+        if (hmin > hmax) continue;
         Aabb3f hbb{};
         hbb.min_p = {hf.offset.x, hf.offset.y, hf.offset.z + hmin * hf.scale.z};
         hbb.max_p = {hf.offset.x + static_cast<float>(hf.sample_count - 1u) * hf.scale.x,
@@ -855,13 +912,14 @@ std::vector<gpu::SdfMaterialBrick> SdfBrickCompiler::CompileGeometryToBricks(con
                         }
                     }
 
-                    // 2. Analytic boxes exact signed distance (CSG union = min)
-                    for (size_t bi = 0; bi < desc.boxes.size(); ++bi) {
-                        const float d_box = AnalyticBoxSignedDistance(p, desc.boxes[bi]);
+                    // 2. Analytic boxes exact signed distance (CSG union = min) with AABB early-out
+                    for (size_t bi = 0; bi < valid_boxes.size(); ++bi) {
+                        if (box_aabbs[bi].DistanceSqToPoint(p) > max_d2) continue;
+                        const float d_box = AnalyticBoxSignedDistance(p, valid_boxes[bi]);
                         if (!has_sdf || d_box < best_sdf) {
                             best_sdf = d_box;
-                            best_mat = (desc.boxes[bi].itu_mat_id >= 1u && desc.boxes[bi].itu_mat_id <= 8u)
-                                           ? desc.boxes[bi].itu_mat_id
+                            best_mat = (valid_boxes[bi].itu_mat_id >= 1u && valid_boxes[bi].itu_mat_id <= 8u)
+                                           ? valid_boxes[bi].itu_mat_id
                                            : 1u;
                             has_sdf = true;
                         }
@@ -918,26 +976,41 @@ std::vector<gpu::SdfMaterialBrick> SdfBrickCompiler::CompileGeometryToBricks(con
     return sorted;
 }
 
-std::vector<gpu::SdfMaterialBrick> SdfBrickCompiler::CompileChunkSync(const ChunkGeometryDesc& desc) {
+std::vector<gpu::SdfMaterialBrick> SdfBrickCompiler::CompileChunkSync(const ChunkGeometryDesc& desc, bool append) {
+    uint64_t evict_gen = 0ULL;
+    {
+        std::lock_guard<std::mutex> lock(atlas_mutex_);
+        evict_gen = chunk_evict_gen_[desc.chunk_coord];
+        if (!append) {
+            chunk_lookahead_keys_.erase(desc.chunk_coord);
+        }
+    }
     jobs_submitted_.fetch_add(1ULL, std::memory_order_relaxed);
     auto bricks = CompileGeometryToBricks(desc, cfg_.voxel_size_m, cfg_.narrow_band_voxels, cfg_.max_bricks_per_chunk);
-    CommitCompiledBricks(desc.chunk_coord, bricks);
+    CommitCompiledBricks(desc.chunk_coord, bricks, append, evict_gen);
     jobs_completed_.fetch_add(1ULL, std::memory_order_relaxed);
     return bricks;
 }
 
-uint64_t SdfBrickCompiler::SubmitChunkAsync(ChunkGeometryDesc desc) {
+uint64_t SdfBrickCompiler::SubmitChunkAsync(ChunkGeometryDesc desc, bool append) {
+    const uint64_t id = next_job_id_.fetch_add(1ULL, std::memory_order_relaxed);
     if (workers_.empty()) {
-        const uint64_t id = next_job_id_++;
-        CompileChunkSync(desc);
+        CompileChunkSync(desc, append);
         return id;
     }
 
-    uint64_t id = 0ULL;
+    // Strict lock order: queue_mutex_ -> atlas_mutex_ (atomic w.r.t. EvictChunkBricks)
     {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        id = next_job_id_++;
-        job_queue_.push_back(CompileJob{id, std::move(desc)});
+        std::lock_guard<std::mutex> qlock(queue_mutex_);
+        uint64_t evict_gen = 0ULL;
+        {
+            std::lock_guard<std::mutex> alock(atlas_mutex_);
+            evict_gen = chunk_evict_gen_[desc.chunk_coord];
+            if (!append) {
+                chunk_lookahead_keys_.erase(desc.chunk_coord);
+            }
+        }
+        job_queue_.push_back(CompileJob{id, evict_gen, append, std::move(desc)});
         jobs_submitted_.fetch_add(1ULL, std::memory_order_relaxed);
     }
     queue_cv_.notify_one();
@@ -949,6 +1022,10 @@ uint64_t SdfBrickCompiler::SubmitShmChunkAsync(const fpv::shm::ShmCollisionChunk
         EvictChunkBricks(msg.chunk_coord_32m);
         return 0ULL;
     }
+
+    const bool is_append    = ((msg.flags & fpv::shm::kChunkFlagAppend) != 0u);
+    const bool is_lookahead = ((msg.flags & fpv::shm::kChunkFlagLookaheadHit) != 0u);
+
     ChunkGeometryDesc desc{};
     desc.chunk_coord = msg.chunk_coord_32m;
     desc.version     = msg.chunk_version;
@@ -956,18 +1033,60 @@ uint64_t SdfBrickCompiler::SubmitShmChunkAsync(const fpv::shm::ShmCollisionChunk
     const uint32_t n_tris  = std::min(msg.num_triangles, fpv::shm::kMaxChunkTriangles);
     const uint32_t n_boxes = std::min(msg.num_boxes, fpv::shm::kMaxChunkBoxes);
     desc.triangles.reserve(n_tris);
-    for (uint32_t i = 0u; i < n_tris; ++i) {
-        desc.triangles.push_back({msg.triangles[i].v0, msg.triangles[i].v1,
-                                  msg.triangles[i].v2, msg.triangles[i].itu_mat_id});
-    }
     desc.boxes.reserve(n_boxes);
+
+    if (is_append && is_lookahead) {
+        // Deduplicate repetitive RDR2 START_SHAPE_TEST_CAPSULE hit patches per chunk so hovering
+        // over already-mapped terrain/walls doesn't recompile or leak unbounded duplicate bricks.
+        std::lock_guard<std::mutex> lock(atlas_mutex_);
+        auto& hist = chunk_lookahead_keys_[msg.chunk_coord_32m];
+        constexpr float kDupRadiusSq = 0.15f * 0.15f;
+
+        for (uint32_t i = 0u; i < n_tris; ++i) {
+            const auto& st = msg.triangles[i];
+            if (!IsFiniteVec3f(st.v0) || !IsFiniteVec3f(st.v1) || !IsFiniteVec3f(st.v2)) continue;
+            const Vec3f cand_c = (st.v0 + st.v1 + st.v2) * (1.0f / 3.0f);
+            const Vec3f cand_n = (st.v1 - st.v0).cross(st.v2 - st.v0).normalized();
+            if (cand_n.lengthSq() < 0.25f) continue;
+
+            bool dup = false;
+            for (const auto& k : hist) {
+                if (k.itu_mat_id == st.itu_mat_id &&
+                    (k.centroid - cand_c).lengthSq() <= kDupRadiusSq &&
+                    k.normal.dot(cand_n) > 0.96f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            if (hist.size() >= kMaxLookaheadDedupKeysPerChunk) {
+                hist.pop_front();
+            }
+            hist.push_back(LookaheadPatchKey{cand_c, cand_n, st.itu_mat_id});
+            desc.triangles.push_back({st.v0, st.v1, st.v2, st.itu_mat_id});
+        }
+    } else {
+        for (uint32_t i = 0u; i < n_tris; ++i) {
+            const auto& st = msg.triangles[i];
+            if (!IsFiniteVec3f(st.v0) || !IsFiniteVec3f(st.v1) || !IsFiniteVec3f(st.v2)) continue;
+            desc.triangles.push_back({st.v0, st.v1, st.v2, st.itu_mat_id});
+        }
+    }
+
     for (uint32_t i = 0u; i < n_boxes; ++i) {
         const auto& sb = msg.boxes[i];
-        Quatd       q{sb.rot_quat_xyzw[3], sb.rot_quat_xyzw[0], sb.rot_quat_xyzw[1], sb.rot_quat_xyzw[2]};
-        if (q.normSq() < 1e-8) q = Quatd::Identity();
+        if (!IsFiniteVec3f(sb.center_world_m) || !IsFiniteVec3f(sb.half_extents_m)) continue;
+        Quatd q{sb.rot_quat_xyzw[3], sb.rot_quat_xyzw[0], sb.rot_quat_xyzw[1], sb.rot_quat_xyzw[2]};
+        if (!IsFiniteQuatd(q) || q.normSq() < 1e-8) q = Quatd::Identity();
         desc.boxes.push_back({sb.center_world_m, sb.half_extents_m, q.normalized(), sb.itu_mat_id});
     }
-    return SubmitChunkAsync(std::move(desc));
+
+    if (is_append && desc.triangles.empty() && desc.boxes.empty()) {
+        return 0ULL;
+    }
+
+    return SubmitChunkAsync(std::move(desc), is_append);
 }
 
 void SdfBrickCompiler::WaitAllIdle() {
@@ -975,14 +1094,80 @@ void SdfBrickCompiler::WaitAllIdle() {
     idle_cv_.wait(lock, [this]() { return job_queue_.empty() && in_flight_ == 0u; });
 }
 
-void SdfBrickCompiler::EvictChunkBricks(const Vec3i& chunk_coord) {
-    std::lock_guard<std::mutex> lock(atlas_mutex_);
-    auto it = chunk_to_bricks_.find(chunk_coord);
-    if (it == chunk_to_bricks_.end()) return;
-    for (const Vec3i& bc : it->second) {
+void SdfBrickCompiler::RebuildAtlasBrickLocked(const Vec3i& bc) {
+    auto owners_it = brick_owners_.find(bc);
+    if (owners_it == brick_owners_.end() || owners_it->second.empty()) {
+        if (owners_it != brick_owners_.end()) {
+            brick_owners_.erase(owners_it);
+        }
         brick_atlas_.erase(bc);
+        return;
     }
-    chunk_to_bricks_.erase(it);
+
+    bool                  first = true;
+    gpu::SdfMaterialBrick merged{};
+    for (const Vec3i& owner_chunk : owners_it->second) {
+        auto cb_it = chunk_bricks_.find(owner_chunk);
+        if (cb_it == chunk_bricks_.end()) continue;
+        auto b_it = cb_it->second.find(bc);
+        if (b_it == cb_it->second.end()) continue;
+        if (first) {
+            merged = b_it->second;
+            first  = false;
+        } else {
+            MergeBricksCsgUnion(merged, b_it->second);
+        }
+    }
+
+    if (first) {
+        brick_owners_.erase(owners_it);
+        brick_atlas_.erase(bc);
+    } else {
+        brick_atlas_[bc] = merged;
+    }
+}
+
+void SdfBrickCompiler::EvictChunkBricks(const Vec3i& chunk_coord) {
+    // Strict lock order: queue_mutex_ -> atlas_mutex_ (atomic w.r.t. SubmitChunkAsync)
+    bool became_idle = false;
+    {
+        std::lock_guard<std::mutex> qlock(queue_mutex_);
+        for (auto it = job_queue_.begin(); it != job_queue_.end();) {
+            if (it->desc.chunk_coord == chunk_coord) {
+                it = job_queue_.erase(it);
+                jobs_completed_.fetch_add(1ULL, std::memory_order_relaxed);
+            } else {
+                ++it;
+            }
+        }
+        became_idle = (job_queue_.empty() && in_flight_ == 0u);
+
+        std::lock_guard<std::mutex> alock(atlas_mutex_);
+        chunk_evict_gen_[chunk_coord] += 1ULL;
+        chunk_lookahead_keys_.erase(chunk_coord);
+
+        auto cb_it = chunk_bricks_.find(chunk_coord);
+        if (cb_it != chunk_bricks_.end()) {
+            std::vector<Vec3i> affected_bricks;
+            affected_bricks.reserve(cb_it->second.size());
+            for (const auto& kv : cb_it->second) {
+                affected_bricks.push_back(kv.first);
+            }
+            chunk_bricks_.erase(cb_it);
+
+            for (const Vec3i& bc : affected_bricks) {
+                auto o_it = brick_owners_.find(bc);
+                if (o_it != brick_owners_.end()) {
+                    auto& owners = o_it->second;
+                    owners.erase(std::remove(owners.begin(), owners.end(), chunk_coord), owners.end());
+                }
+                RebuildAtlasBrickLocked(bc);
+            }
+        }
+    }
+    if (became_idle) {
+        idle_cv_.notify_all();
+    }
 }
 
 uint32_t SdfBrickCompiler::DrainDirtyBricksForDma(gpu::SdfMaterialBrick* dst_pinned, uint32_t max_count) noexcept {
@@ -1018,27 +1203,74 @@ SdfCompilerStats SdfBrickCompiler::GetStats() const {
 }
 
 void SdfBrickCompiler::CommitCompiledBricks(const Vec3i&                              chunk_coord,
-                                            const std::vector<gpu::SdfMaterialBrick>& bricks) {
+                                            const std::vector<gpu::SdfMaterialBrick>& bricks,
+                                            bool                                      append,
+                                            uint64_t                                  expected_evict_gen) {
+    std::vector<gpu::SdfMaterialBrick> dirty_to_stage;
     {
         std::lock_guard<std::mutex> lock(atlas_mutex_);
-        auto old_it = chunk_to_bricks_.find(chunk_coord);
-        if (old_it != chunk_to_bricks_.end()) {
-            for (const Vec3i& bc : old_it->second) {
-                brick_atlas_.erase(bc);
-            }
-            old_it->second.clear();
+        // Discard stale in-flight results if this chunk was evicted after the job was submitted
+        if (chunk_evict_gen_[chunk_coord] != expected_evict_gen) {
+            return;
         }
-        std::vector<Vec3i>& list = chunk_to_bricks_[chunk_coord];
-        list.reserve(bricks.size());
+
+        if (!append) {
+            auto old_it = chunk_bricks_.find(chunk_coord);
+            if (old_it != chunk_bricks_.end()) {
+                std::vector<Vec3i> old_coords;
+                old_coords.reserve(old_it->second.size());
+                for (const auto& kv : old_it->second) {
+                    old_coords.push_back(kv.first);
+                }
+                old_it->second.clear();
+                for (const Vec3i& bc : old_coords) {
+                    auto o_it = brick_owners_.find(bc);
+                    if (o_it != brick_owners_.end()) {
+                        auto& owners = o_it->second;
+                        owners.erase(std::remove(owners.begin(), owners.end(), chunk_coord), owners.end());
+                    }
+                    RebuildAtlasBrickLocked(bc);
+                }
+            }
+        }
+
+        BrickMap& cmap = chunk_bricks_[chunk_coord];
+        dirty_to_stage.reserve(bricks.size());
+
         for (const auto& b : bricks) {
-            brick_atlas_[b.world_brick_coord] = b;
-            list.push_back(b.world_brick_coord);
+            const Vec3i bc = b.world_brick_coord;
+            auto existing  = cmap.find(bc);
+            if (existing != cmap.end()) {
+                if (append) {
+                    MergeBricksCsgUnion(existing->second, b);
+                } else {
+                    existing->second = b;
+                }
+            } else {
+                if (cmap.size() >= cfg_.max_bricks_per_chunk) {
+                    continue; // Respect per-chunk brick cap under sustained streaming
+                }
+                cmap.emplace(bc, b);
+                auto& owners = brick_owners_[bc];
+                if (std::find(owners.begin(), owners.end(), chunk_coord) == owners.end()) {
+                    owners.push_back(chunk_coord);
+                }
+            }
+            RebuildAtlasBrickLocked(bc);
+            auto atlas_it = brick_atlas_.find(bc);
+            if (atlas_it != brick_atlas_.end()) {
+                dirty_to_stage.push_back(atlas_it->second);
+            }
+        }
+
+        if (cmap.empty()) {
+            chunk_bricks_.erase(chunk_coord);
         }
     }
 
-    if (!bricks.empty()) {
-        staging_ring_.PushBatch(bricks.data(), static_cast<uint32_t>(bricks.size()));
-        bricks_compiled_.fetch_add(bricks.size(), std::memory_order_relaxed);
+    if (!dirty_to_stage.empty()) {
+        staging_ring_.PushBatch(dirty_to_stage.data(), static_cast<uint32_t>(dirty_to_stage.size()));
+        bricks_compiled_.fetch_add(dirty_to_stage.size(), std::memory_order_relaxed);
     }
 }
 
@@ -1047,10 +1279,25 @@ void SdfBrickCompiler::WorkerLoop() {
         CompileJob job{};
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
-            queue_cv_.wait(lock, [this]() { return stop_ || !job_queue_.empty(); });
+            auto find_runnable = [&]() -> std::deque<CompileJob>::iterator {
+                for (auto it = job_queue_.begin(); it != job_queue_.end(); ++it) {
+                    if (in_flight_chunks_.find(it->desc.chunk_coord) == in_flight_chunks_.end()) {
+                        return it;
+                    }
+                }
+                return job_queue_.end();
+            };
+
+            queue_cv_.wait(lock, [&]() {
+                return (stop_ && job_queue_.empty()) || (find_runnable() != job_queue_.end());
+            });
             if (stop_ && job_queue_.empty()) return;
-            job = std::move(job_queue_.front());
-            job_queue_.pop_front();
+
+            auto it = find_runnable();
+            if (it == job_queue_.end()) continue;
+            job = std::move(*it);
+            job_queue_.erase(it);
+            in_flight_chunks_.insert(job.desc.chunk_coord);
             ++in_flight_;
         }
 
@@ -1058,16 +1305,18 @@ void SdfBrickCompiler::WorkerLoop() {
                                               cfg_.voxel_size_m,
                                               cfg_.narrow_band_voxels,
                                               cfg_.max_bricks_per_chunk);
-        CommitCompiledBricks(job.desc.chunk_coord, bricks);
+        CommitCompiledBricks(job.desc.chunk_coord, bricks, job.append, job.evict_gen);
         jobs_completed_.fetch_add(1ULL, std::memory_order_relaxed);
 
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
+            in_flight_chunks_.erase(job.desc.chunk_coord);
             --in_flight_;
             if (job_queue_.empty() && in_flight_ == 0u) {
                 idle_cv_.notify_all();
             }
         }
+        queue_cv_.notify_all();
     }
 }
 
