@@ -65,6 +65,7 @@ struct CacheStats {
     uint64_t eviction_count      = 0;
     uint64_t blade_sweep_queries = 0;
     uint64_t duct_sweep_queries  = 0;
+    uint64_t hull_sweep_queries  = 0;
 };
 
 struct RotorSweepInput {
@@ -96,6 +97,14 @@ struct RotorSweepInput {
 
     float    fracture_speed_mps  = 12.0f; // Polycarbonate tip-strike fracture threshold
     float    yield_speed_mps     = 4.0f;  // Plastic bend onset threshold
+
+    // Central airframe hull CCD (nose-first / belly-first rigid-body impacts against walls & terrain)
+    bool     enable_airframe_hull = true;
+    Vec3f    inertia_diag_kgm2    = {0.0038f, 0.0042f, 0.0068f};
+    Vec3f    hull_half_extents_m  = {0.064f, 0.054f, 0.028f};
+    Vec3f    hull_offset_body_m   = {0.0f, 0.0f, -0.004f};
+    float    hull_restitution     = 0.28f;
+    float    hull_friction_mu_k   = 0.38f;
 };
 
 struct BladeHitEvent {
@@ -124,6 +133,53 @@ struct RotorSweepResult {
     float         rotor_imbalance_mr[kMaxMotors]{}; // Net centrifugal eccentricity [kg*m]
     BladeHitEvent events[16]{};
     uint32_t      event_count = 0u;
+
+    // Central airframe hull contact diagnostics (accumulated into total_impulse_world / total_torque_world)
+    bool          hull_hit           = false;
+    uint8_t       hull_itu_mat_id    = 1u;
+    float         hull_penetration_m = 0.0f;
+    Vec3f         hull_contact_normal{};
+    Vec3f         hull_contact_point{};
+    Vec3f         hull_impulse_world{};
+    Vec3f         hull_torque_world{};
+};
+
+struct AirframeHullSweepInput {
+    Vec3d  pos_prev_world{};
+    Vec3d  pos_curr_world{};
+    Quatd  quat_prev           = Quatd::Identity();
+    Quatd  quat_curr           = Quatd::Identity();
+    Vec3d  vel_world{};
+    Vec3d  omega_body{};
+    double dt_s                = 1.0 / 32000.0;
+    float  drone_mass_kg       = 0.680f;
+    Vec3f  inertia_diag_kgm2   = {0.0038f, 0.0042f, 0.0068f};
+    Vec3f  hull_half_extents_m = {0.064f, 0.054f, 0.028f};
+    Vec3f  hull_offset_body_m  = {0.0f, 0.0f, -0.004f};
+    float  restitution         = 0.28f;
+    float  friction_mu_k       = 0.38f;
+};
+
+struct AirframeHullSweepResult {
+    bool     any_contact         = false;
+    bool     swept_hit           = false;
+    uint32_t contact_point_count = 0u;
+    uint8_t  itu_mat_id          = 1u;
+    float    max_penetration_m   = 0.0f;
+    float    impact_speed_mps    = 0.0f;
+    Vec3f    contact_point_world{};
+    Vec3f    contact_normal_world{};
+    Vec3f    normal_impulse_world{};
+    Vec3f    friction_impulse_world{};
+    Vec3f    total_impulse_world{};
+    Vec3f    total_torque_world{};
+};
+
+struct TerrainHeightResult {
+    bool    hit        = false;
+    float   height_z_m = 0.0f;
+    Vec3f   normal{};
+    uint8_t itu_mat_id = 0u;
 };
 
 struct WhoopDuctSweepInput {
@@ -188,12 +244,19 @@ public:
     bool       ContainsChunk(const Vec3i& chunk_coord) const;
     CacheStats GetStats() const;
 
-    // General raycast helper against cached world geometry (back-face safe).
-    RayHitResult CastRay(const Vec3f& origin, const Vec3f& direction_and_length) const;
+    // General raycast & vertical terrain height query helpers against cached world geometry (back-face safe).
+    RayHitResult        CastRay(const Vec3f& origin, const Vec3f& direction_and_length) const;
+    TerrainHeightResult QueryTerrainHeight(float world_x,
+                                           float world_y,
+                                           float query_top_z = 2000.0f,
+                                           float max_depth_m = 4000.0f) const;
 
-    // Core 10 (16-32 kHz) swept blade-tip arc CCD updating __mmask16 intact_mask,
-    // plastic bend delta_theta_bend, modal inertias (I_beta, I_theta), and imbalance.
+    // Core 10 (16-32 kHz) swept blade-tip arc CCD (+ optional central airframe hull CCD) updating
+    // __mmask16 intact_mask, plastic bend delta_theta_bend, modal inertias, imbalance & impact impulses.
     RotorSweepResult SweepRotors32kHz(const RotorSweepInput& in, BladeDamageState& io_damage) const;
+
+    // Core 10 (16-32 kHz) central airframe hull BoxShape CCD (nose-first / belly-first bounce & torque).
+    AirframeHullSweepResult SweepAirframeHull32kHz(const AirframeHullSweepInput& in) const;
 
     // Core 10 (16-32 kHz) viscoelastic whoop-duct torus CCD (mu_k = 0.18 wall-ride).
     WhoopDuctSweepResult SweepWhoopDucts32kHz(const WhoopDuctSweepInput& in) const;
@@ -201,8 +264,9 @@ public:
     // Helper: compute 32m chunk coordinate from world position.
     static Vec3i WorldToChunkCoord(const Vec3d& world_pos) noexcept;
 
-    // Helper: populate RotorSweepInput & WhoopDuctSweepInput geometry from SimPresetParams.
+    // Helper: populate sweep geometry inputs from SimPresetParams.
     static void PopulateRotorInputFromPreset(const SimPresetParams& preset, RotorSweepInput& out) noexcept;
+    static void PopulateHullInputFromPreset(const SimPresetParams& preset, AirframeHullSweepInput& out) noexcept;
     static void PopulateDuctInputFromPreset(const SimPresetParams& preset, WhoopDuctSweepInput& out) noexcept;
 
 private:

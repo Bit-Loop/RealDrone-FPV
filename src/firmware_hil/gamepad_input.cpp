@@ -39,17 +39,26 @@ bool IsLikelyGamepadDeviceName(const std::string& name) noexcept {
         return false;
     }
     const std::string low = ToLowerAscii(name);
-    // Reject mice, keyboards, trackpads, consumer control endpoints, and controller motion/gyro subdevices
+    // Reject mice, keyboards, trackpads, tablets, consumer control endpoints,
+    // and controller motion/IMU/gyro subdevices (e.g., DualSense Motion Sensors, Switch Pro IMU).
     static constexpr const char* kRejectTokens[] = {
         "mouse",
         "keyboard",
         "touchpad",
         "trackpad",
+        "trackpoint",
+        "trackball",
         "motion sensor",
         "accelerometer",
         "gyroscope",
         "consumer control",
         "system control",
+        "stylus",
+        "wacom",
+        "tablet",
+        " imu",
+        "-imu",
+        "_imu",
         "abko",
         "razer deathadder",
         "logitech g pro"
@@ -63,6 +72,9 @@ bool IsLikelyGamepadDeviceName(const std::string& name) noexcept {
 }
 
 float ApplyGamepadStickCurve(float raw_norm, float deadband, float expo) noexcept {
+    if (!std::isfinite(raw_norm)) {
+        return 0.0f;
+    }
     const float v  = std::clamp(raw_norm, -1.0f, 1.0f);
     const float db = std::clamp(deadband, 0.0f, 0.35f);
     const float av = std::fabs(v);
@@ -76,6 +88,9 @@ float ApplyGamepadStickCurve(float raw_norm, float deadband, float expo) noexcep
 }
 
 float MapGamepadThrottle(float raw_up_norm, GamepadThrottleMode mode, float hover_norm) noexcept {
+    if (!std::isfinite(raw_up_norm)) {
+        return (mode == GamepadThrottleMode::LinearFull) ? -1.0f : std::clamp(hover_norm, -0.80f, 0.50f);
+    }
     const float u = std::clamp(raw_up_norm, -1.0f, 1.0f);
     if (mode == GamepadThrottleMode::LinearFull) {
         return u;
@@ -91,8 +106,40 @@ float MapGamepadThrottle(float raw_up_norm, GamepadThrottleMode mode, float hove
     return std::clamp(h + u * (h + 1.0f), -1.0f, 1.0f);
 }
 
+float ComputeGamepadHoverNorm(float target_motor_hover_0_1, float motor_idle_0_1) noexcept {
+    const float idle     = std::clamp(std::isfinite(motor_idle_0_1) ? motor_idle_0_1 : 0.055f, 0.0f, 0.30f);
+    const float u_hover  = std::clamp(std::isfinite(target_motor_hover_0_1) ? target_motor_hover_0_1 : 0.244f,
+                                      idle, 0.95f);
+    const float stick_01 = (u_hover - idle) / std::max(1.0f - idle, 1e-4f);
+    return std::clamp(2.0f * stick_01 - 1.0f, -0.80f, 0.50f);
+}
+
+GamepadInput::GamepadInput() noexcept : GamepadInput(GamepadConfig{}) {}
+
+GamepadInput::GamepadInput(const GamepadConfig& cfg) noexcept
+    : cfg_(cfg), armed_(cfg.start_armed), flight_mode_(cfg.start_mode) {
+    UpdateMappedAxes();
+}
+
 GamepadInput::~GamepadInput() {
     Close();
+}
+
+void GamepadInput::SetConfig(const GamepadConfig& cfg) noexcept {
+    cfg_ = cfg;
+    UpdateMappedAxes();
+}
+
+void GamepadInput::SetFlightMode(GamepadFlightMode mode) noexcept {
+    flight_mode_ = mode;
+    UpdateMappedAxes();
+}
+
+void GamepadInput::GetMappedAetr(float out_aetr[4]) const noexcept {
+    if (!out_aetr) return;
+    for (int i = 0; i < 4; ++i) {
+        out_aetr[i] = aetr_[i];
+    }
 }
 
 void GamepadInput::ResolveAxisAndButtonMaps() {
@@ -202,10 +249,35 @@ bool GamepadInput::Open() {
         std::memset(raw_axes_, 0, sizeof(raw_axes_));
         std::memset(raw_buttons_, 0, sizeof(raw_buttons_));
         ResolveAxisAndButtonMaps();
-        UpdateMappedAxes();
 
-        // Drain initial synthetic JS_EVENT_INIT state so axes start cleanly aligned
-        (void)PollOnce(nullptr);
+        // Drain initial synthetic JS_EVENT_INIT state without firing phantom edge triggers
+        struct js_event ev{};
+        while (true) {
+            const ssize_t n = ::read(fd_, &ev, sizeof(ev));
+            if (n == static_cast<ssize_t>(sizeof(ev))) {
+                const uint8_t type = static_cast<uint8_t>(ev.type & ~JS_EVENT_INIT);
+                if (type == JS_EVENT_AXIS && ev.number < 32u) {
+                    raw_axes_[ev.number] = std::clamp(static_cast<float>(ev.value) / 32767.0f, -1.0f, 1.0f);
+                } else if (type == JS_EVENT_BUTTON && ev.number < 64u) {
+                    raw_buttons_[ev.number] = (ev.value != 0);
+                }
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        auto read_btn = [&](int i) -> bool {
+            return (i >= 0 && i < 64) ? raw_buttons_[i] : false;
+        };
+        rewind_held_      = read_btn(btn_rewind_);
+        prev_arm_btn_     = read_btn(btn_arm_) || read_btn(btn_start_);
+        prev_mode_btn_    = read_btn(btn_angle_) || read_btn(btn_lb_);
+        prev_respawn_btn_ = read_btn(btn_respawn_);
+        prev_rb_btn_      = read_btn(btn_rb_);
+        UpdateMappedAxes();
         return true;
     }
 #endif
@@ -219,10 +291,17 @@ void GamepadInput::Close() {
         fd_ = -1;
     }
 #endif
-    connected_   = false;
-    rewind_held_ = false;
+    connected_        = false;
+    rewind_held_      = false;
+    prev_arm_btn_     = false;
+    prev_mode_btn_    = false;
+    prev_respawn_btn_ = false;
+    prev_rb_btn_      = false;
+    std::memset(raw_axes_, 0, sizeof(raw_axes_));
+    std::memset(raw_buttons_, 0, sizeof(raw_buttons_));
     device_name_.clear();
     device_path_.clear();
+    UpdateMappedAxes();
 }
 
 void GamepadInput::UpdateMappedAxes() noexcept {
@@ -256,39 +335,12 @@ void GamepadInput::UpdateMappedAxes() noexcept {
     aetr_[3] = ApplyGamepadStickCurve(raw_yaw,   cfg_.stick_deadband, cfg_.stick_expo);
 }
 
-bool GamepadInput::PollOnce(GamepadPilotActions* out_actions) {
-    if (out_actions) {
-        *out_actions = GamepadPilotActions{};
-    }
-    if (!connected_) {
-        return false;
-    }
-
-#if defined(__linux__)
-    struct js_event ev{};
-    while (true) {
-        const ssize_t n = ::read(fd_, &ev, sizeof(ev));
-        if (n == static_cast<ssize_t>(sizeof(ev))) {
-            const uint8_t type = static_cast<uint8_t>(ev.type & ~JS_EVENT_INIT);
-            if (type == JS_EVENT_AXIS && ev.number < 32u) {
-                raw_axes_[ev.number] = std::clamp(static_cast<float>(ev.value) / 32767.0f, -1.0f, 1.0f);
-            } else if (type == JS_EVENT_BUTTON && ev.number < 64u) {
-                raw_buttons_[ev.number] = (ev.value != 0);
-            }
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            break;
-        }
-        // Device unplugged or I/O error
-        Close();
-        return false;
-    }
-
-    UpdateMappedAxes();
-
+void GamepadInput::ProcessButtons(const bool* btn_rise_latched, GamepadPilotActions* out_actions) noexcept {
     auto read_btn = [&](int idx) -> bool {
         return (idx >= 0 && idx < 64) ? raw_buttons_[idx] : false;
+    };
+    auto read_latched = [&](int idx) -> bool {
+        return (btn_rise_latched && idx >= 0 && idx < 64) ? btn_rise_latched[idx] : false;
     };
 
     const bool arm_now     = read_btn(btn_arm_) || read_btn(btn_start_);
@@ -297,8 +349,14 @@ bool GamepadInput::PollOnce(GamepadPilotActions* out_actions) {
     const bool respawn_now = read_btn(btn_respawn_);
     const bool rb_now      = read_btn(btn_rb_);
 
-    const bool arm_edge  = (arm_now && !prev_arm_btn_);
-    const bool mode_edge = (mode_now && !prev_mode_btn_);
+    const bool arm_edge     = (arm_now && !prev_arm_btn_) ||
+                              (!prev_arm_btn_ && (read_latched(btn_arm_) || read_latched(btn_start_)));
+    const bool mode_edge    = (mode_now && !prev_mode_btn_) ||
+                              (!prev_mode_btn_ && (read_latched(btn_angle_) || read_latched(btn_lb_)));
+    const bool respawn_edge = (respawn_now && !prev_respawn_btn_) ||
+                              (!prev_respawn_btn_ && read_latched(btn_respawn_));
+    const bool rb_edge      = (rb_now && !prev_rb_btn_) ||
+                              (!prev_rb_btn_ && read_latched(btn_rb_));
 
     if (arm_edge) {
         armed_ = !armed_;
@@ -315,8 +373,8 @@ bool GamepadInput::PollOnce(GamepadPilotActions* out_actions) {
         out_actions->rewind_held      = rewind_now;
         out_actions->rewind_edge_down = (rewind_now && !rewind_held_);
         out_actions->rewind_edge_up   = (!rewind_now && rewind_held_);
-        out_actions->respawn_pressed  = (respawn_now && !prev_respawn_btn_);
-        out_actions->overlay_pressed  = (rb_now && !prev_rb_btn_);
+        out_actions->respawn_pressed  = respawn_edge;
+        out_actions->overlay_pressed  = rb_edge;
         out_actions->arm_toggled      = arm_edge;
         out_actions->mode_changed     = mode_edge;
         out_actions->active_mode      = flight_mode_;
@@ -327,6 +385,72 @@ bool GamepadInput::PollOnce(GamepadPilotActions* out_actions) {
     prev_mode_btn_    = mode_now;
     prev_respawn_btn_ = respawn_now;
     prev_rb_btn_      = rb_now;
+}
+
+void GamepadInput::ProcessSyntheticState(const float*         axes,
+                                         int                  num_axes,
+                                         const bool*          buttons,
+                                         int                  num_buttons,
+                                         GamepadPilotActions* out_actions) noexcept {
+    if (out_actions) {
+        *out_actions = GamepadPilotActions{};
+    }
+    if (axes && num_axes > 0) {
+        const int n = std::min(num_axes, 32);
+        for (int i = 0; i < n; ++i) {
+            raw_axes_[i] = std::isfinite(axes[i]) ? std::clamp(axes[i], -1.0f, 1.0f) : 0.0f;
+        }
+    }
+    if (buttons && num_buttons > 0) {
+        const int n = std::min(num_buttons, 64);
+        for (int i = 0; i < n; ++i) {
+            raw_buttons_[i] = buttons[i];
+        }
+    }
+    UpdateMappedAxes();
+    ProcessButtons(nullptr, out_actions);
+}
+
+bool GamepadInput::PollOnce(GamepadPilotActions* out_actions) {
+    if (out_actions) {
+        *out_actions = GamepadPilotActions{};
+    }
+    if (!connected_) {
+        return false;
+    }
+
+#if defined(__linux__)
+    bool            btn_rise_latched[64]{};
+    struct js_event ev{};
+    while (true) {
+        const ssize_t n = ::read(fd_, &ev, sizeof(ev));
+        if (n == static_cast<ssize_t>(sizeof(ev))) {
+            const bool    is_init = ((ev.type & JS_EVENT_INIT) != 0u);
+            const uint8_t type    = static_cast<uint8_t>(ev.type & ~JS_EVENT_INIT);
+            if (type == JS_EVENT_AXIS && ev.number < 32u) {
+                raw_axes_[ev.number] = std::clamp(static_cast<float>(ev.value) / 32767.0f, -1.0f, 1.0f);
+            } else if (type == JS_EVENT_BUTTON && ev.number < 64u) {
+                const bool pressed = (ev.value != 0);
+                if (!is_init && pressed && !raw_buttons_[ev.number]) {
+                    btn_rise_latched[ev.number] = true;
+                }
+                raw_buttons_[ev.number] = pressed;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        }
+        // Device unplugged or I/O error
+        Close();
+        return false;
+    }
+
+    UpdateMappedAxes();
+    ProcessButtons(btn_rise_latched, out_actions);
     return true;
 #else
     return false;

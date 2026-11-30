@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "jolt_world_cache.h"
@@ -114,10 +115,10 @@ public:
     SdfBrickCompiler& operator=(const SdfBrickCompiler&) = delete;
 
     // Synchronous deterministic compilation (also publishes bricks to atlas & staging ring).
-    std::vector<gpu::SdfMaterialBrick> CompileChunkSync(const ChunkGeometryDesc& desc);
+    std::vector<gpu::SdfMaterialBrick> CompileChunkSync(const ChunkGeometryDesc& desc, bool append = false);
 
     // Asynchronous compilation dispatched onto Cores 11-13 worker pool.
-    uint64_t SubmitChunkAsync(ChunkGeometryDesc desc);
+    uint64_t SubmitChunkAsync(ChunkGeometryDesc desc, bool append = false);
     uint64_t SubmitShmChunkAsync(const fpv::shm::ShmCollisionChunkMsg& msg);
 
     // Wait until all queued async jobs have completed.
@@ -149,28 +150,46 @@ private:
     };
 
     struct CompileJob {
-        uint64_t          job_id = 0ULL;
+        uint64_t          job_id    = 0ULL;
+        uint64_t          evict_gen = 0ULL;
+        bool              append    = false;
         ChunkGeometryDesc desc;
     };
 
+    struct LookaheadPatchKey {
+        Vec3f   centroid{};
+        Vec3f   normal{};
+        uint8_t itu_mat_id = 1u;
+    };
+
+    using BrickMap = std::unordered_map<Vec3i, gpu::SdfMaterialBrick, BrickCoordHash>;
+
     void WorkerLoop();
-    void CommitCompiledBricks(const Vec3i& chunk_coord, const std::vector<gpu::SdfMaterialBrick>& bricks);
+    void RebuildAtlasBrickLocked(const Vec3i& bc);
+    void CommitCompiledBricks(const Vec3i&                              chunk_coord,
+                              const std::vector<gpu::SdfMaterialBrick>& bricks,
+                              bool                                      append,
+                              uint64_t                                  expected_evict_gen);
 
     SdfCompilerConfig   cfg_{};
     SdfBrickStagingRing staging_ring_;
 
-    mutable std::mutex                                                  atlas_mutex_;
-    std::unordered_map<Vec3i, gpu::SdfMaterialBrick, BrickCoordHash>    brick_atlas_;
-    std::unordered_map<Vec3i, std::vector<Vec3i>, BrickCoordHash>       chunk_to_bricks_;
+    mutable std::mutex                                                 atlas_mutex_;
+    BrickMap                                                           brick_atlas_;
+    std::unordered_map<Vec3i, BrickMap, BrickCoordHash>                chunk_bricks_;
+    std::unordered_map<Vec3i, std::vector<Vec3i>, BrickCoordHash>      brick_owners_;
+    std::unordered_map<Vec3i, uint64_t, BrickCoordHash>                chunk_evict_gen_;
+    std::unordered_map<Vec3i, std::deque<LookaheadPatchKey>, BrickCoordHash> chunk_lookahead_keys_;
 
-    std::mutex               queue_mutex_;
-    std::condition_variable  queue_cv_;
-    std::condition_variable  idle_cv_;
-    std::deque<CompileJob>   job_queue_;
-    uint64_t                 next_job_id_ = 1ULL;
-    uint32_t                 in_flight_   = 0u;
-    bool                     stop_        = false;
-    std::vector<std::thread> workers_;
+    std::mutex                                queue_mutex_;
+    std::condition_variable                   queue_cv_;
+    std::condition_variable                   idle_cv_;
+    std::deque<CompileJob>                    job_queue_;
+    std::unordered_set<Vec3i, BrickCoordHash> in_flight_chunks_;
+    std::atomic<uint64_t>                     next_job_id_{1ULL};
+    uint32_t                                  in_flight_ = 0u;
+    bool                                      stop_      = false;
+    std::vector<std::thread>                  workers_;
 
     std::atomic<uint64_t> jobs_submitted_{0ULL};
     std::atomic<uint64_t> jobs_completed_{0ULL};

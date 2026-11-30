@@ -149,6 +149,68 @@ inline JPH::Quat ToJphQ(const Quatd& q) noexcept {
 }
 inline Vec3f FromJph(const JPH::Vec3& v) noexcept { return {v.GetX(), v.GetY(), v.GetZ()}; }
 
+inline bool IsFiniteVec3f(const Vec3f& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+inline bool IsFiniteVec3d(const Vec3d& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+inline bool IsFiniteQuatd(const Quatd& q) noexcept {
+    return std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
+}
+
+inline constexpr size_t kMaxRetainedChunkTriangles = 2048u;
+inline constexpr size_t kMaxRetainedChunkBoxes     = 256u;
+
+inline bool IsDuplicateLookaheadTriangle(const std::vector<WorldTriangle>& existing,
+                                         const WorldTriangle&              cand) noexcept {
+    const Vec3f cand_c = (cand.v0 + cand.v1 + cand.v2) * (1.0f / 3.0f);
+    const Vec3f cand_n = (cand.v1 - cand.v0).cross(cand.v2 - cand.v0).normalized();
+    if (cand_n.lengthSq() < 0.25f) return true; // Degenerate triangle
+    constexpr float kDupRadiusSq = 0.15f * 0.15f;
+    for (const auto& t : existing) {
+        if (t.itu_mat_id != cand.itu_mat_id) continue;
+        const Vec3f c = (t.v0 + t.v1 + t.v2) * (1.0f / 3.0f);
+        if ((c - cand_c).lengthSq() > kDupRadiusSq) continue;
+        const Vec3f n = (t.v1 - t.v0).cross(t.v2 - t.v0).normalized();
+        if (n.dot(cand_n) > 0.96f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool IsDuplicateBox(const std::vector<WorldBox>& existing, const WorldBox& cand) noexcept {
+    constexpr float kCenterTolSq = 0.10f * 0.10f;
+    constexpr float kExtTolSq    = 0.05f * 0.05f;
+    for (const auto& b : existing) {
+        if (b.itu_mat_id != cand.itu_mat_id) continue;
+        if ((b.center - cand.center).lengthSq() <= kCenterTolSq &&
+            (b.half_extents - cand.half_extents).lengthSq() <= kExtTolSq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline float ComputeRigidBodyEffMass(const Vec3f& r_world,
+                                     const Vec3f& dir_world,
+                                     const Quatd& q_bw,
+                                     float        mass_kg,
+                                     const Vec3f& inertia_diag_kgm2) noexcept {
+    const float inv_m = 1.0f / std::max(mass_kg, 1e-4f);
+    const float ix    = std::max(inertia_diag_kgm2.x, 1e-7f);
+    const float iy    = std::max(inertia_diag_kgm2.y, 1e-7f);
+    const float iz    = std::max(inertia_diag_kgm2.z, 1e-7f);
+
+    const Vec3f r_cross_d_w = r_world.cross(dir_world);
+    const Vec3f r_cross_d_b = ToVec3f(q_bw.rotateInverse(ToVec3d(r_cross_d_w)));
+    const float ang_term    = (r_cross_d_b.x * r_cross_d_b.x) / ix +
+                              (r_cross_d_b.y * r_cross_d_b.y) / iy +
+                              (r_cross_d_b.z * r_cross_d_b.z) / iz;
+    return 1.0f / std::max(inv_m + ang_term, 1e-6f);
+}
+
 inline Quatd SlerpQuat(const Quatd& a, const Quatd& b, double t) noexcept {
     Quatd qa = a.normalized();
     Quatd qb = b.normalized();
@@ -239,6 +301,8 @@ struct JoltWorldCache::Impl {
     // Shared ITU material instances (indices 0..8)
     JPH::PhysicsMaterialList itu_materials;
 
+    // Strict lock hierarchy: ingest_mutex (writers only) -> cache_mutex (shared readers / brief writer swap)
+    std::mutex                                          ingest_mutex;
     mutable std::shared_mutex                           cache_mutex;
     std::list<Vec3i>                                    lru_order; // Front = MRU, Back = LRU
     std::unordered_map<Vec3i, ChunkCacheEntry, Vec3iHash> chunks;
@@ -248,6 +312,7 @@ struct JoltWorldCache::Impl {
 
     mutable std::atomic<uint64_t> blade_queries{0ULL};
     mutable std::atomic<uint64_t> duct_queries{0ULL};
+    mutable std::atomic<uint64_t> hull_queries{0ULL};
 
     Impl(uint64_t budget, uint32_t max_bodies) : budget_bytes(budget) {
         AcquireJoltGlobal();
@@ -302,6 +367,7 @@ struct JoltWorldCache::Impl {
             JPH::TriangleList jph_tris;
             jph_tris.reserve(desc.triangles.size());
             for (const auto& t : desc.triangles) {
+                if (!IsFiniteVec3f(t.v0) || !IsFiniteVec3f(t.v1) || !IsFiniteVec3f(t.v2)) continue;
                 const JPH::Vec3 v0 = ToJph(t.v0);
                 const JPH::Vec3 v1 = ToJph(t.v1);
                 const JPH::Vec3 v2 = ToJph(t.v2);
@@ -324,6 +390,9 @@ struct JoltWorldCache::Impl {
 
         // 2. Oriented / Axis-Aligned BoxShapes
         for (const auto& b : desc.boxes) {
+            if (!IsFiniteVec3f(b.center) || !IsFiniteVec3f(b.half_extents) || !IsFiniteQuatd(b.rotation)) {
+                continue;
+            }
             if (b.half_extents.x <= 1e-4f || b.half_extents.y <= 1e-4f || b.half_extents.z <= 1e-4f) {
                 continue;
             }
@@ -340,24 +409,31 @@ struct JoltWorldCache::Impl {
 
         // 3. ConvexHullShapes
         for (const auto& ch : desc.convex_hulls) {
-            if (ch.points.size() < 4u) continue;
+            if (ch.points.size() < 4u || !IsFiniteVec3f(ch.position) || !IsFiniteQuatd(ch.rotation)) continue;
             JPH::Array<JPH::Vec3> pts;
             pts.reserve(ch.points.size());
             for (const auto& p : ch.points) {
-                pts.push_back(ToJph(p));
+                if (IsFiniteVec3f(p)) {
+                    pts.push_back(ToJph(p));
+                }
             }
+            if (pts.size() < 4u) continue;
             const uint8_t mat_idx = (ch.itu_mat_id < 9u) ? ch.itu_mat_id : 1u;
             JPH::ConvexHullShapeSettings hull_settings(pts, 0.005f, itu_materials[mat_idx]);
             auto res = hull_settings.Create();
             if (res.IsValid()) {
                 parts.push_back({res.Get(), ToJph(ch.position), ToJphQ(ch.rotation)});
-                est_bytes += 512ULL + static_cast<uint64_t>(ch.points.size()) * 32ULL;
+                est_bytes += 512ULL + static_cast<uint64_t>(pts.size()) * 32ULL;
             }
         }
 
         // 4. HeightFieldShapes (terrain parks/slopes)
         for (const auto& hf : desc.height_fields) {
             if (hf.sample_count < 2u || hf.heights.size() < static_cast<size_t>(hf.sample_count) * hf.sample_count) {
+                continue;
+            }
+            if (!IsFiniteVec3f(hf.offset) || !IsFiniteVec3f(hf.scale) ||
+                hf.scale.x <= 1e-6f || hf.scale.y <= 1e-6f || hf.scale.z <= 1e-6f) {
                 continue;
             }
             const uint8_t mat_idx = (hf.itu_mat_id < 9u) ? hf.itu_mat_id : 7u;
@@ -373,7 +449,8 @@ struct JoltWorldCache::Impl {
                 for (uint32_t y = 0u; y < n; ++y) {
                     const uint32_t src_y = (n - 1u) - y;
                     for (uint32_t x = 0u; x < n; ++x) {
-                        flipped[static_cast<size_t>(y) * n + x] = hf.heights[static_cast<size_t>(src_y) * n + x];
+                        const float h = hf.heights[static_cast<size_t>(src_y) * n + x];
+                        flipped[static_cast<size_t>(y) * n + x] = std::isfinite(h) ? h : 0.0f;
                     }
                 }
                 const JPH::Vec3 hf_scale(hf.scale.x, hf.scale.z, hf.scale.y);
@@ -387,8 +464,12 @@ struct JoltWorldCache::Impl {
                     est_bytes += 4096ULL + static_cast<uint64_t>(n) * n * 8ULL;
                 }
             } else {
+                std::vector<float> clean_h(static_cast<size_t>(n) * n);
+                for (size_t i = 0; i < clean_h.size(); ++i) {
+                    clean_h[i] = std::isfinite(hf.heights[i]) ? hf.heights[i] : 0.0f;
+                }
                 JPH::HeightFieldShapeSettings hf_settings(
-                    hf.heights.data(), ToJph(hf.offset), ToJph(hf.scale), n, mat_indices.data(), itu_materials);
+                    clean_h.data(), ToJph(hf.offset), ToJph(hf.scale), n, mat_indices.data(), itu_materials);
                 auto res = hf_settings.Create();
                 if (res.IsValid()) {
                     parts.push_back({res.Get(), JPH::Vec3::sZero(), JPH::Quat::sIdentity()});
@@ -467,6 +548,225 @@ struct JoltWorldCache::Impl {
             lru_order.pop_back();
         }
     }
+    bool InsertOrUpdateWithIngestHeld(const ChunkGeometryDesc& desc) {
+        // 1. Compile immutable JPH::Shape completely off cache_mutex (safe for concurrent Core 10 readers)
+        JPH::ShapeRefC compiled_shape;
+        uint64_t       est_bytes = 0ULL;
+        if (!CompileChunkShape(desc, compiled_shape, est_bytes)) {
+            return false;
+        }
+
+        // 2. Briefly take write lock to swap body in PhysicsSystem and update LRU list
+        std::unique_lock<std::shared_mutex> lock(cache_mutex);
+        JPH::BodyInterface& bi = physics_system.GetBodyInterface();
+
+        auto it = chunks.find(desc.chunk_coord);
+        if (it != chunks.end()) {
+            if (!it->second.body_id.IsInvalid()) {
+                bi.RemoveBody(it->second.body_id);
+                bi.DestroyBody(it->second.body_id);
+            }
+            used_bytes -= std::min(used_bytes, it->second.size_bytes);
+            lru_order.erase(it->second.lru_it);
+            chunks.erase(it);
+        }
+
+        JPH::BodyCreationSettings bcs(compiled_shape,
+                                      JPH::RVec3::sZero(),
+                                      JPH::Quat::sIdentity(),
+                                      JPH::EMotionType::Static,
+                                      Layers::kNonMoving);
+        JPH::BodyID bid = bi.CreateAndAddBody(bcs, JPH::EActivation::DontActivate);
+        if (bid.IsInvalid()) {
+            return false;
+        }
+
+        lru_order.push_front(desc.chunk_coord);
+        ChunkCacheEntry entry{};
+        entry.coord         = desc.chunk_coord;
+        entry.version       = desc.version;
+        entry.size_bytes    = est_bytes;
+        entry.body_id       = bid;
+        entry.shape         = compiled_shape;
+        entry.retained_geom = desc;
+        entry.lru_it        = lru_order.begin();
+
+        chunks.emplace(desc.chunk_coord, std::move(entry));
+        used_bytes += est_bytes;
+        total_inserts++;
+
+        EvictToBudgetLocked(&desc.chunk_coord);
+        physics_system.OptimizeBroadPhase();
+        return true;
+    }
+
+    // Central airframe hull BoxShape CCD — caller MUST already hold shared_lock(cache_mutex).
+    AirframeHullSweepResult SweepAirframeHullLocked(const AirframeHullSweepInput& in) const {
+        AirframeHullSweepResult res{};
+        hull_queries.fetch_add(1ULL, std::memory_order_relaxed);
+        if (chunks.empty()) {
+            return res;
+        }
+        if (!IsFiniteVec3d(in.pos_prev_world) || !IsFiniteVec3d(in.pos_curr_world) ||
+            !IsFiniteQuatd(in.quat_prev) || !IsFiniteQuatd(in.quat_curr) ||
+            !IsFiniteVec3d(in.vel_world) || !IsFiniteVec3d(in.omega_body)) {
+            return res;
+        }
+
+        const float hx = std::clamp(in.hull_half_extents_m.x, 0.008f, 0.50f);
+        const float hy = std::clamp(in.hull_half_extents_m.y, 0.008f, 0.50f);
+        const float hz = std::clamp(in.hull_half_extents_m.z, 0.005f, 0.30f);
+        const float convex_r = std::min({0.004f, hx * 0.15f, hy * 0.15f, hz * 0.15f});
+        JPH::BoxShape hull_box(JPH::Vec3(hx, hy, hz), convex_r);
+
+        const Quatd q_prev = in.quat_prev.normalized();
+        const Quatd q_curr = in.quat_curr.normalized();
+        const Vec3d p_hull_prev = in.pos_prev_world + q_prev.rotate(ToVec3d(in.hull_offset_body_m));
+        const Vec3d p_hull_curr = in.pos_curr_world + q_curr.rotate(ToVec3d(in.hull_offset_body_m));
+
+        const JPH::NarrowPhaseQuery& npq = physics_system.GetNarrowPhaseQuery();
+
+        JPH::CollideShapeSettings col_cfg;
+        col_cfg.mBackFaceMode     = JPH::EBackFaceMode::CollideWithBackFaces;
+        col_cfg.mActiveEdgeMode   = JPH::EActiveEdgeMode::CollideOnlyWithActive;
+        col_cfg.mCollectFacesMode = JPH::ECollectFacesMode::NoFaces;
+
+        JPH::AllHitCollisionCollector<JPH::CollideShapeCollector> pen_col;
+        npq.CollideShapeWithInternalEdgeRemoval(
+            &hull_box,
+            JPH::Vec3::sReplicate(1.0f),
+            JPH::RMat44::sRotationTranslation(ToJphQ(q_curr), ToJphR(p_hull_curr)),
+            col_cfg,
+            ToJphR(p_hull_curr),
+            pen_col);
+
+        bool     hit_found   = false;
+        bool     swept_hit   = false;
+        float    max_pen     = 0.0f;
+        Vec3f    contact_pt{};
+        Vec3f    contact_n{};
+        uint8_t  mat_id      = 1u;
+        uint32_t n_contacts  = 0u;
+
+        if (!pen_col.mHits.empty()) {
+            // Find deepest valid penetration contact first
+            for (const auto& h : pen_col.mHits) {
+                const Vec3f n = (-FromJph(h.mPenetrationAxis)).normalized();
+                if (n.lengthSq() < 0.25f) continue;
+                if (!hit_found || h.mPenetrationDepth > max_pen) {
+                    max_pen   = std::max(0.0f, h.mPenetrationDepth);
+                    mat_id    = ResolveMaterialId(h.mBodyID2, h.mSubShapeID2);
+                    hit_found = true;
+                }
+            }
+            if (hit_found) {
+                // Average contacts within 1 mm / 15% of deepest penetration for stable support centroid
+                const float tol = std::max(0.001f, max_pen * 0.15f);
+                Vec3f pt_sum{};
+                Vec3f n_sum{};
+                for (const auto& h : pen_col.mHits) {
+                    if (h.mPenetrationDepth + tol < max_pen) continue;
+                    const Vec3f n = (-FromJph(h.mPenetrationAxis)).normalized();
+                    if (n.lengthSq() < 0.25f) continue;
+                    pt_sum += ToVec3f(p_hull_curr) + FromJph(h.mContactPointOn2);
+                    n_sum  += n;
+                    ++n_contacts;
+                }
+                if (n_contacts > 0u) {
+                    contact_pt = pt_sum * (1.0f / static_cast<float>(n_contacts));
+                    contact_n  = n_sum.normalized();
+                    if (contact_n.lengthSq() < 0.25f) {
+                        hit_found = false;
+                    }
+                } else {
+                    hit_found = false;
+                }
+            }
+        }
+
+        // High-speed swept approach cast (catches fast impacts / tunneling across thin patches)
+        if (!hit_found) {
+            const Vec3f disp = ToVec3f(p_hull_curr - p_hull_prev);
+            if (disp.lengthSq() > 1e-12f) {
+                JPH::ShapeCastSettings cast_cfg;
+                cast_cfg.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces;
+                cast_cfg.mBackFaceModeConvex    = JPH::EBackFaceMode::CollideWithBackFaces;
+
+                JPH::RShapeCast shape_cast(
+                    &hull_box,
+                    JPH::Vec3::sReplicate(1.0f),
+                    JPH::RMat44::sRotationTranslation(ToJphQ(q_prev), ToJphR(p_hull_prev)),
+                    ToJph(disp));
+                JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> cast_col;
+                npq.CastShape(shape_cast, cast_cfg, ToJphR(p_hull_prev), cast_col);
+                if (cast_col.HadHit()) {
+                    Vec3f n = (-FromJph(cast_col.mHit.mPenetrationAxis)).normalized();
+                    if (n.lengthSq() >= 0.25f) {
+                        if (n.dot(disp) > 0.0f) {
+                            n = -n; // Ensure normal opposes swept approach even on 0-thickness backfaces
+                        }
+                        hit_found  = true;
+                        swept_hit  = true;
+                        n_contacts = 1u;
+                        max_pen    = std::max(0.0f, cast_col.mHit.mPenetrationDepth);
+                        contact_n  = n;
+                        contact_pt = ToVec3f(p_hull_prev) + FromJph(cast_col.mHit.mContactPointOn2);
+                        mat_id     = ResolveMaterialId(cast_col.mHit.mBodyID2, cast_col.mHit.mSubShapeID2);
+                    }
+                }
+            }
+        }
+
+        if (!hit_found) {
+            return res;
+        }
+
+        const Vec3f vel_w   = ToVec3f(in.vel_world);
+        const Vec3f omega_w = ToVec3f(q_curr.rotate(in.omega_body));
+        const Vec3f r_arm   = contact_pt - ToVec3f(in.pos_curr_world);
+        const Vec3f v_pt    = vel_w + omega_w.cross(r_arm);
+        const float vn      = v_pt.dot(contact_n); // < 0 means approaching obstacle
+        const float vn_app  = std::max(0.0f, -vn);
+
+        const float m_eff_n = ComputeRigidBodyEffMass(
+            r_arm, contact_n, q_curr, in.drone_mass_kg, in.inertia_diag_kgm2);
+        const float eff_e = (vn_app > 0.35f) ? std::clamp(in.restitution, 0.0f, 0.90f) : 0.0f;
+        const float v_sep = std::min(max_pen * 60.0f, 3.0f);
+        const float dv_n  = (vn < 0.0f) ? ((1.0f + eff_e) * vn_app + v_sep)
+                                        : std::max(0.0f, v_sep - vn);
+        const float j_n   = m_eff_n * dv_n;
+
+        Vec3f j_normal{};
+        Vec3f j_fric{};
+        if (j_n > 0.0f) {
+            j_normal = contact_n * j_n;
+            const Vec3f v_tang     = v_pt - contact_n * vn;
+            const float v_tang_mag = v_tang.length();
+            if (v_tang_mag > 1e-5f) {
+                const Vec3f t_dir   = v_tang / v_tang_mag;
+                const float m_eff_t = ComputeRigidBodyEffMass(
+                    r_arm, t_dir, q_curr, in.drone_mass_kg, in.inertia_diag_kgm2);
+                const float mu_k    = std::clamp(in.friction_mu_k, 0.0f, 1.5f);
+                const float j_f_mag = std::min(mu_k * j_n, m_eff_t * v_tang_mag);
+                j_fric              = -t_dir * j_f_mag;
+            }
+        }
+
+        const Vec3f j_tot = j_normal + j_fric;
+        res.any_contact            = true;
+        res.swept_hit              = swept_hit;
+        res.contact_point_count    = n_contacts;
+        res.itu_mat_id             = mat_id;
+        res.max_penetration_m      = max_pen;
+        res.impact_speed_mps       = vn_app;
+        res.contact_point_world    = contact_pt;
+        res.contact_normal_world   = contact_n;
+        res.normal_impulse_world   = j_normal;
+        res.friction_impulse_world = j_fric;
+        res.total_impulse_world    = j_tot;
+        res.total_torque_world     = r_arm.cross(j_tot);
+        return res;
+    }
 };
 
 JoltWorldCache::JoltWorldCache(uint64_t lru_budget_bytes, uint32_t max_bodies)
@@ -482,55 +782,8 @@ Vec3i JoltWorldCache::WorldToChunkCoord(const Vec3d& world_pos) noexcept {
 }
 
 bool JoltWorldCache::InsertOrUpdateChunk(const ChunkGeometryDesc& desc) {
-    // 1. Compile immutable JPH::Shape completely off-lock (safe for Cores 11-13 worker pool)
-    JPH::ShapeRefC compiled_shape;
-    uint64_t       est_bytes = 0ULL;
-    if (!impl_->CompileChunkShape(desc, compiled_shape, est_bytes)) {
-        return false;
-    }
-
-    // 2. Briefly take write lock to swap body in PhysicsSystem and update LRU list
-    std::unique_lock<std::shared_mutex> lock(impl_->cache_mutex);
-    JPH::BodyInterface& bi = impl_->physics_system.GetBodyInterface();
-
-    auto it = impl_->chunks.find(desc.chunk_coord);
-    if (it != impl_->chunks.end()) {
-        if (!it->second.body_id.IsInvalid()) {
-            bi.RemoveBody(it->second.body_id);
-            bi.DestroyBody(it->second.body_id);
-        }
-        impl_->used_bytes -= std::min(impl_->used_bytes, it->second.size_bytes);
-        impl_->lru_order.erase(it->second.lru_it);
-        impl_->chunks.erase(it);
-    }
-
-    JPH::BodyCreationSettings bcs(compiled_shape,
-                                  JPH::RVec3::sZero(),
-                                  JPH::Quat::sIdentity(),
-                                  JPH::EMotionType::Static,
-                                  Layers::kNonMoving);
-    JPH::BodyID bid = bi.CreateAndAddBody(bcs, JPH::EActivation::DontActivate);
-    if (bid.IsInvalid()) {
-        return false;
-    }
-
-    impl_->lru_order.push_front(desc.chunk_coord);
-    ChunkCacheEntry entry{};
-    entry.coord         = desc.chunk_coord;
-    entry.version       = desc.version;
-    entry.size_bytes    = est_bytes;
-    entry.body_id       = bid;
-    entry.shape         = compiled_shape;
-    entry.retained_geom = desc;
-    entry.lru_it        = impl_->lru_order.begin();
-
-    impl_->chunks.emplace(desc.chunk_coord, std::move(entry));
-    impl_->used_bytes += est_bytes;
-    impl_->total_inserts++;
-
-    impl_->EvictToBudgetLocked(&desc.chunk_coord);
-    impl_->physics_system.OptimizeBroadPhase();
-    return true;
+    std::lock_guard<std::mutex> ingest_lock(impl_->ingest_mutex);
+    return impl_->InsertOrUpdateWithIngestHeld(desc);
 }
 
 bool JoltWorldCache::IngestShmChunk(const fpv::shm::ShmCollisionChunkMsg& msg) {
@@ -538,38 +791,81 @@ bool JoltWorldCache::IngestShmChunk(const fpv::shm::ShmCollisionChunkMsg& msg) {
         return EvictChunk(msg.chunk_coord_32m);
     }
 
+    std::lock_guard<std::mutex> ingest_lock(impl_->ingest_mutex);
+
     ChunkGeometryDesc desc{};
     desc.chunk_coord = msg.chunk_coord_32m;
     desc.version     = msg.chunk_version;
 
-    if ((msg.flags & fpv::shm::kChunkFlagAppend) != 0u) {
+    const bool is_append    = ((msg.flags & fpv::shm::kChunkFlagAppend) != 0u);
+    const bool is_lookahead = ((msg.flags & fpv::shm::kChunkFlagLookaheadHit) != 0u);
+    bool       existed      = false;
+
+    if (is_append) {
         std::shared_lock<std::shared_mutex> lock(impl_->cache_mutex);
         auto it = impl_->chunks.find(msg.chunk_coord_32m);
         if (it != impl_->chunks.end()) {
-            desc = it->second.retained_geom;
+            desc         = it->second.retained_geom;
             desc.version = msg.chunk_version;
+            existed      = true;
         }
     }
 
     const uint32_t n_tris  = std::min(msg.num_triangles, fpv::shm::kMaxChunkTriangles);
     const uint32_t n_boxes = std::min(msg.num_boxes, fpv::shm::kMaxChunkBoxes);
-    desc.triangles.reserve(desc.triangles.size() + n_tris);
+    size_t         added_primitives = 0u;
+
+    desc.triangles.reserve(std::min(desc.triangles.size() + n_tris, kMaxRetainedChunkTriangles + n_tris));
     for (uint32_t i = 0u; i < n_tris; ++i) {
         const auto& st = msg.triangles[i];
-        desc.triangles.push_back({st.v0, st.v1, st.v2, st.itu_mat_id});
+        if (!IsFiniteVec3f(st.v0) || !IsFiniteVec3f(st.v1) || !IsFiniteVec3f(st.v2)) continue;
+        WorldTriangle wt{st.v0, st.v1, st.v2, st.itu_mat_id};
+        if (is_append && is_lookahead && IsDuplicateLookaheadTriangle(desc.triangles, wt)) {
+            continue;
+        }
+        desc.triangles.push_back(wt);
+        ++added_primitives;
     }
-    desc.boxes.reserve(desc.boxes.size() + n_boxes);
-    for (uint32_t i = 0u; i < n_boxes; ++i) {
-        const auto& sb = msg.boxes[i];
-        Quatd       q{sb.rot_quat_xyzw[3], sb.rot_quat_xyzw[0], sb.rot_quat_xyzw[1], sb.rot_quat_xyzw[2]};
-        if (q.normSq() < 1e-8) q = Quatd::Identity();
-        desc.boxes.push_back({sb.center_world_m, sb.half_extents_m, q.normalized(), sb.itu_mat_id});
+    if (desc.triangles.size() > kMaxRetainedChunkTriangles) {
+        const size_t excess = desc.triangles.size() - kMaxRetainedChunkTriangles;
+        desc.triangles.erase(desc.triangles.begin(), desc.triangles.begin() + static_cast<std::ptrdiff_t>(excess));
     }
 
-    return InsertOrUpdateChunk(desc);
+    desc.boxes.reserve(std::min(desc.boxes.size() + n_boxes, kMaxRetainedChunkBoxes + n_boxes));
+    for (uint32_t i = 0u; i < n_boxes; ++i) {
+        const auto& sb = msg.boxes[i];
+        if (!IsFiniteVec3f(sb.center_world_m) || !IsFiniteVec3f(sb.half_extents_m)) continue;
+        Quatd q{sb.rot_quat_xyzw[3], sb.rot_quat_xyzw[0], sb.rot_quat_xyzw[1], sb.rot_quat_xyzw[2]};
+        if (!IsFiniteQuatd(q) || q.normSq() < 1e-8) q = Quatd::Identity();
+        WorldBox wb{sb.center_world_m, sb.half_extents_m, q.normalized(), sb.itu_mat_id};
+        if (is_append && is_lookahead && IsDuplicateBox(desc.boxes, wb)) {
+            continue;
+        }
+        desc.boxes.push_back(wb);
+        ++added_primitives;
+    }
+    if (desc.boxes.size() > kMaxRetainedChunkBoxes) {
+        const size_t excess = desc.boxes.size() - kMaxRetainedChunkBoxes;
+        desc.boxes.erase(desc.boxes.begin(), desc.boxes.begin() + static_cast<std::ptrdiff_t>(excess));
+    }
+
+    // If an incremental lookahead patch added zero new geometry to an already cached chunk,
+    // touch its LRU recency cleanly without paying for a redundant MeshShape rebuild.
+    if (is_append && existed && added_primitives == 0u) {
+        std::unique_lock<std::shared_mutex> lock(impl_->cache_mutex);
+        auto it = impl_->chunks.find(msg.chunk_coord_32m);
+        if (it != impl_->chunks.end()) {
+            impl_->lru_order.splice(impl_->lru_order.begin(), impl_->lru_order, it->second.lru_it);
+            it->second.version = msg.chunk_version;
+        }
+        return true;
+    }
+
+    return impl_->InsertOrUpdateWithIngestHeld(desc);
 }
 
 bool JoltWorldCache::EvictChunk(const Vec3i& chunk_coord) {
+    std::lock_guard<std::mutex>         ingest_lock(impl_->ingest_mutex);
     std::unique_lock<std::shared_mutex> lock(impl_->cache_mutex);
     auto it = impl_->chunks.find(chunk_coord);
     if (it == impl_->chunks.end()) return false;
@@ -587,6 +883,7 @@ bool JoltWorldCache::EvictChunk(const Vec3i& chunk_coord) {
 }
 
 void JoltWorldCache::Clear() {
+    std::lock_guard<std::mutex>         ingest_lock(impl_->ingest_mutex);
     std::unique_lock<std::shared_mutex> lock(impl_->cache_mutex);
     impl_->ClearLocked();
 }
@@ -606,11 +903,15 @@ CacheStats JoltWorldCache::GetStats() const {
     st.eviction_count      = impl_->eviction_count;
     st.blade_sweep_queries = impl_->blade_queries.load(std::memory_order_relaxed);
     st.duct_sweep_queries  = impl_->duct_queries.load(std::memory_order_relaxed);
+    st.hull_sweep_queries  = impl_->hull_queries.load(std::memory_order_relaxed);
     return st;
 }
 
 RayHitResult JoltWorldCache::CastRay(const Vec3f& origin, const Vec3f& direction_and_length) const {
     RayHitResult out{};
+    if (!IsFiniteVec3f(origin) || !IsFiniteVec3f(direction_and_length)) {
+        return out;
+    }
     std::shared_lock<std::shared_mutex> lock(impl_->cache_mutex);
 
     JPH::RRayCast        ray(JPH::RVec3(origin.x, origin.y, origin.z), ToJph(direction_and_length));
@@ -631,6 +932,31 @@ RayHitResult JoltWorldCache::CastRay(const Vec3f& origin, const Vec3f& direction
         out.itu_mat_id = impl_->ResolveMaterialId(hit.mBodyID, hit.mSubShapeID2);
     }
     return out;
+}
+
+TerrainHeightResult JoltWorldCache::QueryTerrainHeight(float world_x,
+                                                       float world_y,
+                                                       float query_top_z,
+                                                       float max_depth_m) const {
+    TerrainHeightResult out{};
+    if (!std::isfinite(world_x) || !std::isfinite(world_y) ||
+        !std::isfinite(query_top_z) || !std::isfinite(max_depth_m)) {
+        return out;
+    }
+    const float drop = std::max(1.0f, max_depth_m);
+    const RayHitResult ray_hit = CastRay({world_x, world_y, query_top_z}, {0.0f, 0.0f, -drop});
+    if (ray_hit.hit) {
+        out.hit        = true;
+        out.height_z_m = ray_hit.position.z;
+        out.normal     = (ray_hit.normal.z < 0.0f) ? (-ray_hit.normal) : ray_hit.normal;
+        out.itu_mat_id = ray_hit.itu_mat_id;
+    }
+    return out;
+}
+
+AirframeHullSweepResult JoltWorldCache::SweepAirframeHull32kHz(const AirframeHullSweepInput& in) const {
+    std::shared_lock<std::shared_mutex> lock(impl_->cache_mutex);
+    return impl_->SweepAirframeHullLocked(in);
 }
 
 RotorSweepResult JoltWorldCache::SweepRotors32kHz(const RotorSweepInput& in, BladeDamageState& io_damage) const {
@@ -930,6 +1256,40 @@ RotorSweepResult JoltWorldCache::SweepRotors32kHz(const RotorSweepInput& in, Bla
         }
     }
 
+    // Central airframe hull CCD (already holding shared_lock(cache_mutex))
+    if (in.enable_airframe_hull) {
+        AirframeHullSweepInput hull_in{};
+        hull_in.pos_prev_world      = in.pos_prev_world;
+        hull_in.pos_curr_world      = in.pos_curr_world;
+        hull_in.quat_prev           = in.quat_prev;
+        hull_in.quat_curr           = in.quat_curr;
+        hull_in.vel_world           = in.vel_world;
+        hull_in.omega_body          = in.omega_body;
+        hull_in.dt_s                = in.dt_s;
+        hull_in.drone_mass_kg       = in.drone_mass_kg;
+        hull_in.inertia_diag_kgm2   = in.inertia_diag_kgm2;
+        hull_in.hull_half_extents_m = in.hull_half_extents_m;
+        hull_in.hull_offset_body_m  = in.hull_offset_body_m;
+        hull_in.restitution         = in.hull_restitution;
+        hull_in.friction_mu_k       = in.hull_friction_mu_k;
+
+        const AirframeHullSweepResult h_res = impl_->SweepAirframeHullLocked(hull_in);
+        if (h_res.any_contact) {
+            res.hull_hit            = true;
+            res.hull_itu_mat_id     = h_res.itu_mat_id;
+            res.hull_penetration_m  = h_res.max_penetration_m;
+            res.hull_contact_normal = h_res.contact_normal_world;
+            res.hull_contact_point  = h_res.contact_point_world;
+            res.hull_impulse_world  = h_res.total_impulse_world;
+            res.hull_torque_world   = h_res.total_torque_world;
+
+            res.any_hit = true;
+            res.hit_count += h_res.contact_point_count;
+            res.total_impulse_world += h_res.total_impulse_world;
+            res.total_torque_world  += h_res.total_torque_world;
+        }
+    }
+
     return res;
 }
 
@@ -1102,6 +1462,28 @@ WhoopDuctSweepResult JoltWorldCache::SweepWhoopDucts32kHz(const WhoopDuctSweepIn
     return res;
 }
 
+void JoltWorldCache::PopulateHullInputFromPreset(const SimPresetParams& preset, AirframeHullSweepInput& out) noexcept {
+    out.drone_mass_kg     = preset.mass_kg;
+    out.inertia_diag_kgm2 = preset.inertia_diag_kgm2;
+
+    float arm_x = 0.0f;
+    float arm_y = 0.0f;
+    for (int m = 0; m < kMaxMotors; ++m) {
+        arm_x = std::max(arm_x, std::fabs(preset.motor_pos_body_m[m].x));
+        arm_y = std::max(arm_y, std::fabs(preset.motor_pos_body_m[m].y));
+    }
+    if (arm_x <= 1e-4f) arm_x = 0.080f;
+    if (arm_y <= 1e-4f) arm_y = 0.080f;
+
+    const float hx = std::clamp(arm_x * 0.80f, 0.014f, 0.120f);
+    const float hy = std::clamp(arm_y * 0.68f, 0.014f, 0.100f);
+    const float hz = (preset.has_duct != 0u) ? 0.012f : std::clamp(arm_x * 0.35f, 0.014f, 0.045f);
+    out.hull_half_extents_m = {hx, hy, hz};
+    out.hull_offset_body_m  = {0.0f, 0.0f, (preset.has_duct != 0u) ? -0.002f : -0.004f};
+    out.restitution         = (preset.has_duct != 0u) ? 0.32f : 0.28f;
+    out.friction_mu_k       = (preset.has_duct != 0u) ? 0.22f : 0.38f;
+}
+
 void JoltWorldCache::PopulateRotorInputFromPreset(const SimPresetParams& preset, RotorSweepInput& out) noexcept {
     out.drone_mass_kg     = preset.mass_kg;
     out.num_rotors        = kMaxMotors;
@@ -1115,6 +1497,15 @@ void JoltWorldCache::PopulateRotorInputFromPreset(const SimPresetParams& preset,
         out.hub_pos_body[m]    = preset.motor_pos_body_m[m];
         out.rotor_axis_body[m] = {0.0f, 0.0f, 1.0f};
     }
+
+    AirframeHullSweepInput hull_tmp{};
+    PopulateHullInputFromPreset(preset, hull_tmp);
+    out.enable_airframe_hull = true;
+    out.inertia_diag_kgm2    = hull_tmp.inertia_diag_kgm2;
+    out.hull_half_extents_m  = hull_tmp.hull_half_extents_m;
+    out.hull_offset_body_m   = hull_tmp.hull_offset_body_m;
+    out.hull_restitution     = hull_tmp.restitution;
+    out.hull_friction_mu_k   = hull_tmp.friction_mu_k;
 }
 
 void JoltWorldCache::PopulateDuctInputFromPreset(const SimPresetParams& preset, WhoopDuctSweepInput& out) noexcept {

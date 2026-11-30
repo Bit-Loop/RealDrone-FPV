@@ -17,7 +17,7 @@
 namespace fpv::hil {
 
 enum class GamepadThrottleMode : uint8_t {
-    CenterHover = 0, // Spring-centered stick: center = hover (~38%), down = 0%, up = 100%
+    CenterHover = 0, // Spring-centered stick: center = hover (~24% motor duty on 5.1" 6S), down = 0%, up = 100%
     LinearFull  = 1  // Direct linear mapping: full-down = 0%, center = 50%, full-up = 100%
 };
 
@@ -49,7 +49,7 @@ struct GamepadPilotActions {
 
 struct GamepadConfig {
     GamepadThrottleMode throttle_mode   = GamepadThrottleMode::CenterHover;
-    float               hover_norm      = -0.24f; // ~38% throttle in [-1, +1] for CenterHover
+    float               hover_norm      = -0.62f; // 19.0% stick -> 23.45% motor duty w/ 5.5% idle (5.1" 6S u_hover=0.223..0.231)
     float               stick_deadband  = 0.06f;  // 6% center deadband for spring-centered sticks
     float               stick_expo      = 0.28f;  // Smooth cubic FPV stick expo
     bool                start_armed     = true;   // Ready to fly once F7 launches drone
@@ -65,17 +65,18 @@ bool IsLikelyGamepadDeviceName(const std::string& name) noexcept;
 // Pure mapping helpers (unit-testable on any platform).
 float ApplyGamepadStickCurve(float raw_norm, float deadband, float expo) noexcept;
 float MapGamepadThrottle(float raw_up_norm, GamepadThrottleMode mode, float hover_norm) noexcept;
+float ComputeGamepadHoverNorm(float target_motor_hover_0_1, float motor_idle_0_1 = 0.055f) noexcept;
 
 class GamepadInput {
 public:
-    GamepadInput() = default;
-    explicit GamepadInput(const GamepadConfig& cfg) noexcept : cfg_(cfg) {}
+    GamepadInput() noexcept;
+    explicit GamepadInput(const GamepadConfig& cfg) noexcept;
     ~GamepadInput();
 
     GamepadInput(const GamepadInput&)            = delete;
     GamepadInput& operator=(const GamepadInput&) = delete;
 
-    void SetConfig(const GamepadConfig& cfg) noexcept { cfg_ = cfg; }
+    void SetConfig(const GamepadConfig& cfg) noexcept;
     const GamepadConfig& GetConfig() const noexcept { return cfg_; }
 
     // Attempts to open the first genuine gamepad under /dev/input/js0..js15.
@@ -86,7 +87,14 @@ public:
     // Returns true if currently connected.
     bool PollOnce(GamepadPilotActions* out_actions = nullptr);
 
-    // Populate a C11 FpvCrsfPacket (AETR + AUX1 arm + AUX2 angle + AUX4 turtle).
+    // Deterministic headless/unit-test injection exercising exact axis mapping & button edge logic.
+    void ProcessSyntheticState(const float*         axes,
+                               int                  num_axes,
+                               const bool*          buttons,
+                               int                  num_buttons,
+                               GamepadPilotActions* out_actions = nullptr) noexcept;
+
+    // Populate a C11 FpvCrsfPacket (AETR + AUX1 arm + AUX2 angle + AUX3 3D + AUX4 turtle).
     void FillCrsfPacket(FpvCrsfPacket* out_pkt,
                         uint8_t        lq_percent = 100u,
                         uint8_t        rf_mode    = 6u,
@@ -94,6 +102,7 @@ public:
                         int8_t         snr_db     = 11,
                         uint16_t       tx_mw      = 100u) const noexcept;
 
+    void               GetMappedAetr(float out_aetr[4]) const noexcept;
     bool               IsConnected() const noexcept { return connected_; }
     const std::string& DeviceName() const noexcept { return device_name_; }
     const std::string& DevicePath() const noexcept { return device_path_; }
@@ -102,11 +111,12 @@ public:
     bool               IsAngleMode() const noexcept { return flight_mode_ == GamepadFlightMode::Level; }
     bool               Is3DMode() const noexcept { return flight_mode_ == GamepadFlightMode::Mode3D; }
     void               SetArmed(bool armed) noexcept { armed_ = armed; }
-    void               SetFlightMode(GamepadFlightMode mode) noexcept { flight_mode_ = mode; }
+    void               SetFlightMode(GamepadFlightMode mode) noexcept;
 
 private:
     void ResolveAxisAndButtonMaps();
     void UpdateMappedAxes() noexcept;
+    void ProcessButtons(const bool* btn_rise_latched, GamepadPilotActions* out_actions) noexcept;
 
     GamepadConfig cfg_{};
     int           fd_        = -1;
@@ -135,7 +145,7 @@ private:
     bool  raw_buttons_[64]{};
 
     // Mapped AETR normalized [-1..+1]
-    float             aetr_[4]{0.0f, 0.0f, -0.24f, 0.0f};
+    float             aetr_[4]{0.0f, 0.0f, -0.62f, 0.0f};
     bool              armed_            = true;
     GamepadFlightMode flight_mode_      = GamepadFlightMode::Level;
     bool              rewind_held_      = false;

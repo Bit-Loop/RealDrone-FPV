@@ -69,6 +69,8 @@ struct alignas(64) RadioSnapshot {
 
 // Known FPV transmitter USB VID/PID recognition (EdgeTX/OpenTX/FrSky/RadioMaster/TBS/ELRS)
 bool IsKnownFpvRadioVidPid(uint16_t vid, uint16_t pid) noexcept;
+// Consumer gamepad vendor IDs excluded from generic HID radio fallback (handled by GamepadInput)
+bool IsKnownConsumerGamepadVid(uint16_t vid) noexcept;
 
 // Pure mathematical conversions (exact Betaflight CRSF 11-bit scale: 172..992..1811)
 uint16_t NormalizedToCrsf11Bit(float norm) noexcept;
