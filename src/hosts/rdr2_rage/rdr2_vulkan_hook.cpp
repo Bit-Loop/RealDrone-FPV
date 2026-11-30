@@ -413,14 +413,14 @@ OsdCellGrid FormatTelemetryOsdGrid(
     WriteOsdString(grid, 1u, 1u, line);
 
     const char* mode_str = "ACRO";
-    if (snap.flight_mode == 1u) mode_str = "ANGLE";
-    else if (snap.flight_mode == 2u) mode_str = "HORIZON";
+    if (snap.flight_mode == 1u) mode_str = "LEVEL";
+    else if (snap.flight_mode == 2u) mode_str = "3D";
     else if (snap.flight_mode == 3u) mode_str = "TURTLE";
 
     if (snap.rewind_active) {
         WriteOsdString(grid, static_cast<uint8_t>(grid.rows / 2u), 8u, "<< F9 REWIND >>");
     } else if (snap.crashed) {
-        WriteOsdString(grid, static_cast<uint8_t>(grid.rows / 2u), 10u, "CRASHED [R]");
+        WriteOsdString(grid, static_cast<uint8_t>(grid.rows / 2u), 9u, "CRASHED [X/R]");
     } else if (!snap.armed) {
         WriteOsdString(grid, static_cast<uint8_t>(grid.rows / 2u), 10u, "DISARMED");
     }

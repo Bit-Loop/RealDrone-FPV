@@ -572,8 +572,12 @@ fpv::AeroFeedbackPacket StepQuadSubstep64kHz(
         if (eng.state.vel_world_mps.z < 0.0) {
             eng.state.vel_world_mps.z = 0.0;
         }
-        eng.state.vel_world_mps.x *= 0.995;
-        eng.state.vel_world_mps.y *= 0.995;
+        // Physical ground contact skid & rotational friction so crashed frames settle cleanly
+        eng.state.vel_world_mps.x    *= 0.992;
+        eng.state.vel_world_mps.y    *= 0.992;
+        eng.state.omega_body_rad_s.x *= 0.992;
+        eng.state.omega_body_rad_s.y *= 0.992;
+        eng.state.omega_body_rad_s.z *= 0.992;
         spec_force_body = eng.state.orientation.rotateInverse(fpv::Vec3d{0.0, 0.0, fpv::kGravityMps2});
     }
 

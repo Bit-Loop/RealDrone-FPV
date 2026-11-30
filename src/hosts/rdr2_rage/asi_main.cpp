@@ -185,12 +185,12 @@ std::string ResolveModuleDirectory(HMODULE mod) {
 }
 
 struct KeyboardPilotTracker {
-    float throttle_norm  = -0.24f; // Starts near gentle hover trim
-    bool  armed          = true;
-    bool  angle_mode     = false;
-    bool  prev_space     = false;
-    bool  prev_tab       = false;
-    bool  ever_touched   = false;
+    float    throttle_norm = -0.24f; // Starts near gentle hover trim
+    bool     armed         = true;
+    uint32_t mode_idx      = 0u;     // 0 = LEVEL, 1 = ACRO, 2 = 3D
+    bool     prev_space    = false;
+    bool     prev_tab      = false;
+    bool     ever_touched  = false;
 
     fpv::rdr2::HostKeyboardPilotState Sample(float dt_s) noexcept {
         auto down = [](int vk) noexcept -> bool {
@@ -215,7 +215,10 @@ struct KeyboardPilotTracker {
             armed = !armed;
         }
         if (k_tab && !prev_tab) {
-            angle_mode = !angle_mode;
+            mode_idx = (mode_idx + 1u) % 3u; // LEVEL -> ACRO -> 3D
+            if (mode_idx == 2u) {
+                throttle_norm = 0.0f; // Center 0% for 3D bidirectional mode
+            }
         }
         prev_space = k_space;
         prev_tab   = k_tab;
@@ -226,12 +229,13 @@ struct KeyboardPilotTracker {
 
         fpv::rdr2::HostKeyboardPilotState out{};
         out.active       = ever_touched;
-        out.axes_aetr[0] = (k_right ? 0.65f : 0.0f) - (k_left ? 0.65f : 0.0f); // Roll
-        out.axes_aetr[1] = (k_up    ? 0.65f : 0.0f) - (k_down ? 0.65f : 0.0f); // Pitch
+        out.axes_aetr[0] = (k_right ? 0.65f : 0.0f) - (k_left ? 0.65f : 0.0f); // Roll (+right)
+        out.axes_aetr[1] = (k_up    ? 0.65f : 0.0f) - (k_down ? 0.65f : 0.0f); // Pitch (+nose down)
         out.axes_aetr[2] = throttle_norm;                                       // Throttle
-        out.axes_aetr[3] = (k_d     ? 0.65f : 0.0f) - (k_a    ? 0.65f : 0.0f); // Yaw
+        out.axes_aetr[3] = (k_a     ? 0.65f : 0.0f) - (k_d    ? 0.65f : 0.0f); // Yaw (+left = +omega_z, D = yaw right)
         out.buttons      = (armed ? fpv::shm::kPilotBtnArmed : 0u) |
-                           (angle_mode ? fpv::shm::kPilotBtnAngleMode : 0u);
+                           ((mode_idx == 0u) ? fpv::shm::kPilotBtnAngleMode : 0u) |
+                           ((mode_idx == 2u) ? fpv::shm::kPilotBtn3DMode : 0u);
         return out;
     }
 };

@@ -198,7 +198,7 @@ bool GamepadInput::Open() {
         num_axes_    = axes;
         num_buttons_ = buttons;
         armed_       = cfg_.start_armed;
-        angle_mode_  = cfg_.start_angle;
+        flight_mode_ = cfg_.start_mode;
         std::memset(raw_axes_, 0, sizeof(raw_axes_));
         std::memset(raw_buttons_, 0, sizeof(raw_buttons_));
         ResolveAxisAndButtonMaps();
@@ -231,19 +231,28 @@ void GamepadInput::UpdateMappedAxes() noexcept {
         return raw_axes_[idx];
     };
 
-    // Mode 2 standard FPV mapping:
-    //   Right Stick X (ax_rx)       -> Roll  (+right)
-    //   Right Stick Y (-ax_ry)      -> Pitch (+forward/nose-down when pushed up)
-    //   Left Stick Y  (-ax_ly)      -> Throttle (+up)
-    //   Left Stick X  (ax_lx)       -> Yaw   (+right)
-    const float raw_roll  = read_ax(ax_rx_);
-    const float raw_pitch = -read_ax(ax_ry_);
-    const float raw_thr   = -read_ax(ax_ly_);
-    const float raw_yaw   = read_ax(ax_lx_);
+    // Mode 2 standard FPV mapping in body FLU (+X forward, +Y left, +Z up):
+    //   Right Stick X (+ax_rx)  -> Roll  (+omega_x = right wing down / roll RIGHT)
+    //   Right Stick Y (-ax_ry)  -> Pitch (+omega_y = nose down / pitch FORWARD)
+    //   Left Stick Y  (-ax_ly)  -> Throttle (+up; symmetric +/-1 in 3D mode, CenterHover in LEVEL/ACRO)
+    //   Left Stick X  (-ax_lx)  -> Yaw   (-omega_z = CW / yaw RIGHT when pushed right!)
+    float raw_roll  = read_ax(ax_rx_);
+    float raw_pitch = -read_ax(ax_ry_);
+    float raw_thr   = -read_ax(ax_ly_);
+    float raw_yaw   = -read_ax(ax_lx_);
+
+    if (cfg_.invert_roll)  raw_roll  = -raw_roll;
+    if (cfg_.invert_pitch) raw_pitch = -raw_pitch;
+    if (cfg_.invert_yaw)   raw_yaw   = -raw_yaw;
 
     aetr_[0] = ApplyGamepadStickCurve(raw_roll,  cfg_.stick_deadband, cfg_.stick_expo);
     aetr_[1] = ApplyGamepadStickCurve(raw_pitch, cfg_.stick_deadband, cfg_.stick_expo);
-    aetr_[2] = MapGamepadThrottle(raw_thr, cfg_.throttle_mode, cfg_.hover_norm);
+    if (flight_mode_ == GamepadFlightMode::Mode3D) {
+        // True 3D bidirectional throttle: center = 0% deadband, up = +thrust, down = reverse thrust
+        aetr_[2] = ApplyGamepadStickCurve(raw_thr, cfg_.stick_deadband, 0.15f);
+    } else {
+        aetr_[2] = MapGamepadThrottle(raw_thr, cfg_.throttle_mode, cfg_.hover_norm);
+    }
     aetr_[3] = ApplyGamepadStickCurve(raw_yaw,   cfg_.stick_deadband, cfg_.stick_expo);
 }
 
@@ -283,16 +292,23 @@ bool GamepadInput::PollOnce(GamepadPilotActions* out_actions) {
     };
 
     const bool arm_now     = read_btn(btn_arm_) || read_btn(btn_start_);
-    const bool angle_now   = read_btn(btn_angle_) || read_btn(btn_lb_);
+    const bool mode_now    = read_btn(btn_angle_) || read_btn(btn_lb_);
     const bool rewind_now  = read_btn(btn_rewind_);
     const bool respawn_now = read_btn(btn_respawn_);
     const bool rb_now      = read_btn(btn_rb_);
 
-    if (arm_now && !prev_arm_btn_) {
+    const bool arm_edge  = (arm_now && !prev_arm_btn_);
+    const bool mode_edge = (mode_now && !prev_mode_btn_);
+
+    if (arm_edge) {
         armed_ = !armed_;
     }
-    if (angle_now && !prev_angle_btn_) {
-        angle_mode_ = !angle_mode_;
+    if (mode_edge) {
+        // Cycle: LEVEL -> ACRO -> 3D -> LEVEL
+        if (flight_mode_ == GamepadFlightMode::Level)       flight_mode_ = GamepadFlightMode::Acro;
+        else if (flight_mode_ == GamepadFlightMode::Acro)   flight_mode_ = GamepadFlightMode::Mode3D;
+        else                                                flight_mode_ = GamepadFlightMode::Level;
+        UpdateMappedAxes();
     }
 
     if (out_actions) {
@@ -301,11 +317,14 @@ bool GamepadInput::PollOnce(GamepadPilotActions* out_actions) {
         out_actions->rewind_edge_up   = (!rewind_now && rewind_held_);
         out_actions->respawn_pressed  = (respawn_now && !prev_respawn_btn_);
         out_actions->overlay_pressed  = (rb_now && !prev_rb_btn_);
+        out_actions->arm_toggled      = arm_edge;
+        out_actions->mode_changed     = mode_edge;
+        out_actions->active_mode      = flight_mode_;
     }
 
     rewind_held_      = rewind_now;
     prev_arm_btn_     = arm_now;
-    prev_angle_btn_   = angle_now;
+    prev_mode_btn_    = mode_now;
     prev_respawn_btn_ = respawn_now;
     prev_rb_btn_      = rb_now;
     return true;
@@ -330,8 +349,11 @@ void GamepadInput::FillCrsfPacket(FpvCrsfPacket* out_pkt,
     out_pkt->ch_11bit[1] = NormalizedToCrsf11Bit(aetr_[1]); // Pitch
     out_pkt->ch_11bit[2] = NormalizedToCrsf11Bit(aetr_[2]); // Throttle
     out_pkt->ch_11bit[3] = NormalizedToCrsf11Bit(aetr_[3]); // Yaw
-    out_pkt->ch_11bit[4] = armed_ ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;       // AUX1: Arm
-    out_pkt->ch_11bit[5] = angle_mode_ ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;  // AUX2: Angle
+    out_pkt->ch_11bit[4] = armed_ ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN; // AUX1: Arm
+    out_pkt->ch_11bit[5] = (flight_mode_ == GamepadFlightMode::Level)
+                               ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;    // AUX2: LEVEL
+    out_pkt->ch_11bit[6] = (flight_mode_ == GamepadFlightMode::Mode3D)
+                               ? FPV_CRSF_CHANNEL_MAX : FPV_CRSF_CHANNEL_MIN;    // AUX3: 3D Bidirectional
     out_pkt->lq_percent  = lq_percent;
     out_pkt->rf_mode     = rf_mode;
     out_pkt->rssi_dbm    = rssi_dbm;

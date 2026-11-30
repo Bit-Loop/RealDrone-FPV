@@ -334,22 +334,25 @@ void SimitlAdapter::DeliverCrsfFrame(const FpvCrsfPacket* pkt, bool dropped) {
 
     rc_target_norm_[0] = norm_ch[0];                                         // Roll [-1..+1]
     rc_target_norm_[1] = norm_ch[1];                                         // Pitch [-1..+1]
-    rc_target_norm_[2] = std::clamp(0.5f * (norm_ch[2] + 1.0f), 0.0f, 1.0f); // Throttle [0..1]
+    rc_target_norm_[2] = std::clamp(0.5f * (norm_ch[2] + 1.0f), 0.0f, 1.0f); // Unipolar Throttle [0..1]
+    rc_target_3d_thr_  = std::clamp(norm_ch[2], -1.0f, 1.0f);                // Bidirectional 3D Throttle [-1..+1]
     rc_target_norm_[3] = norm_ch[3];                                         // Yaw [-1..+1]
 
-    // AUX1 (ch 4) = ARM switch, AUX2 (ch 5) = ANGLE self-level mode, AUX4 (ch 7) = Crash-Flip / Turtle Mode
+    // AUX1 (ch 4) = ARM, AUX2 (ch 5) = LEVEL/ANGLE, AUX3 (ch 6) = 3D Bidirectional, AUX4 (ch 7) = Turtle
     const bool arm_sw    = (pkt->ch_11bit[4] >= 1400u);
     const bool angle_sw  = (pkt->ch_11bit[5] >= 1400u);
+    const bool mode3d_sw = (pkt->ch_11bit[6] >= 1400u);
     const bool turtle_sw = (pkt->ch_11bit[7] >= 1400u);
     if (arm_sw && !arm_switch_prev_) {
-        arm_blocked_high_thr_ = (cfg_.require_low_thr_arm && rc_target_norm_[2] > 0.05f);
+        arm_blocked_high_thr_ = (cfg_.require_low_thr_arm && !mode3d_sw && rc_target_norm_[2] > 0.05f);
     }
     if (!arm_sw) {
         arm_blocked_high_thr_ = false;
     }
     arm_switch_prev_          = arm_sw;
     stats_.armed              = arm_sw && !arm_blocked_high_thr_ && !stats_.failsafe_active;
-    stats_.angle_mode_active  = angle_sw;
+    stats_.mode_3d_active     = mode3d_sw;
+    stats_.angle_mode_active  = angle_sw && !mode3d_sw;
     stats_.turtle_mode_active = stats_.armed && turtle_sw;
 
 #if defined(REALDRONE_WITH_SIMITL_BETAFLIGHT)
@@ -400,6 +403,7 @@ void SimitlAdapter::RunSchedulerTick(float out_motor_throttle_0_1[4]) {
     for (int i = 0; i < 4; ++i) {
         smoothed[i] = rc_pt3_[i].Step(rc_target_norm_[i], a_rc);
     }
+    const float smoothed_3d_thr = rc_pt3_3d_thr_.Step(rc_target_3d_thr_, a_rc);
 
     // Complementary roll/pitch attitude estimate for ANGLE self-leveling mode
     {
@@ -456,12 +460,27 @@ void SimitlAdapter::RunSchedulerTick(float out_motor_throttle_0_1[4]) {
         }
 
         const float idle = cfg_.motor_idle_0_1;
-        const float thr  = idle + (1.0f - idle) * std::clamp(smoothed[2], 0.0f, 1.0f);
-        // Betaflight Quad-X mixer: M0=RR, M1=FR, M2=RL, M3=FL
-        stats_.last_motors[0] = std::clamp(thr - pid_out[0] + pid_out[1] - pid_out[2], idle, 1.0f);
-        stats_.last_motors[1] = std::clamp(thr - pid_out[0] - pid_out[1] + pid_out[2], idle, 1.0f);
-        stats_.last_motors[2] = std::clamp(thr + pid_out[0] + pid_out[1] + pid_out[2], idle, 1.0f);
-        stats_.last_motors[3] = std::clamp(thr + pid_out[0] - pid_out[1] - pid_out[2], idle, 1.0f);
+        if (stats_.mode_3d_active) {
+            // Bidirectional 3D mixer: center deadband -> +/-idle, up = +thrust, down = reverse spin
+            float thr_3d = 0.0f;
+            if (smoothed_3d_thr > 0.03f) {
+                thr_3d = idle + (1.0f - idle) * ((smoothed_3d_thr - 0.03f) / 0.97f);
+            } else if (smoothed_3d_thr < -0.03f) {
+                thr_3d = -idle - (1.0f - idle) * ((-smoothed_3d_thr - 0.03f) / 0.97f);
+            }
+            // Roll/Pitch/Yaw signs remain invariant under reverse spin in FLU Quad-X
+            stats_.last_motors[0] = std::clamp(thr_3d - pid_out[0] + pid_out[1] - pid_out[2], -1.0f, 1.0f);
+            stats_.last_motors[1] = std::clamp(thr_3d - pid_out[0] - pid_out[1] + pid_out[2], -1.0f, 1.0f);
+            stats_.last_motors[2] = std::clamp(thr_3d + pid_out[0] + pid_out[1] + pid_out[2], -1.0f, 1.0f);
+            stats_.last_motors[3] = std::clamp(thr_3d + pid_out[0] - pid_out[1] - pid_out[2], -1.0f, 1.0f);
+        } else {
+            const float thr = idle + (1.0f - idle) * std::clamp(smoothed[2], 0.0f, 1.0f);
+            // Betaflight Quad-X mixer: M0=RR, M1=FR, M2=RL, M3=FL
+            stats_.last_motors[0] = std::clamp(thr - pid_out[0] + pid_out[1] - pid_out[2], idle, 1.0f);
+            stats_.last_motors[1] = std::clamp(thr - pid_out[0] - pid_out[1] + pid_out[2], idle, 1.0f);
+            stats_.last_motors[2] = std::clamp(thr + pid_out[0] + pid_out[1] + pid_out[2], idle, 1.0f);
+            stats_.last_motors[3] = std::clamp(thr + pid_out[0] - pid_out[1] - pid_out[2], idle, 1.0f);
+        }
     }
 #endif
 

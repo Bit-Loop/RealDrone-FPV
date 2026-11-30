@@ -68,24 +68,26 @@ fpv::Vec3i WorldToChunkCoord32m(const fpv::Vec3f& world_pos_m) noexcept {
 
 fpv::Vec3f QuatToRageCamEulerDeg(const fpv::Quatd& q_in) noexcept {
     const fpv::Quatd q = q_in.normalized();
-    // Body/camera +X forward, +Y left, +Z up -> RAGE camera forward is +Y, right +X, up +Z
-    const fpv::Vec3d fwd = q.rotate(fpv::Vec3d{1.0, 0.0, 0.0}).normalized();
-    const fpv::Vec3d up  = q.rotate(fpv::Vec3d{0.0, 0.0, 1.0}).normalized();
+    // Body/camera +X forward, +Y left, +Z up -> RAGE camera forward is +Y, right +X, up +Z.
+    // Verified RAGE SET_CAM_ROT(cam, pitch, roll, yaw, rotOrder=2) builds Rz(yaw)*Rx(pitch)*Ry(roll),
+    // whose 3rd row (world Z of right, fwd, up) is (-cos(p)*sin(r), sin(p), cos(p)*cos(r)).
+    // Using atan2(-right.z, up.z) gives exact roll across all +/-180 deg orientations (incl. 3D inverted!).
+    const fpv::Vec3d fwd   = q.rotate(fpv::Vec3d{1.0, 0.0, 0.0}).normalized();
+    const fpv::Vec3d up    = q.rotate(fpv::Vec3d{0.0, 0.0, 1.0}).normalized();
     const fpv::Vec3d right = fwd.cross(up).normalized();
 
-    const float pitch_deg = static_cast<float>(
-        std::asin(std::clamp(fwd.z, -1.0, 1.0))) * kRadToDeg;
-    const float yaw_deg = static_cast<float>(
-        std::atan2(-fwd.x, fwd.y)) * kRadToDeg;
+    const double fz        = std::clamp(fwd.z, -1.0, 1.0);
+    const float  pitch_deg = static_cast<float>(std::asin(fz)) * kRadToDeg;
+    float        roll_deg  = 0.0f;
+    float        yaw_deg   = 0.0f;
 
-    const fpv::Vec3d world_up{0.0, 0.0, 1.0};
-    const fpv::Vec3d level_right = fwd.cross(world_up).normalized();
-    float roll_deg = 0.0f;
-    if (level_right.lengthSq() > 1e-6) {
-        const fpv::Vec3d level_up = level_right.cross(fwd).normalized();
-        const double cos_r = std::clamp(right.dot(level_right), -1.0, 1.0);
-        const double sin_r = std::clamp(right.dot(level_up), -1.0, 1.0);
-        roll_deg = static_cast<float>(std::atan2(sin_r, cos_r)) * kRadToDeg;
+    if (std::fabs(fz) < 0.9999) {
+        roll_deg = static_cast<float>(std::atan2(-right.z, up.z)) * kRadToDeg;
+        yaw_deg  = static_cast<float>(std::atan2(-fwd.x, fwd.y)) * kRadToDeg;
+    } else {
+        // Straight vertical nose up/down gimbal pole: absorb azimuth cleanly into yaw
+        roll_deg = 0.0f;
+        yaw_deg  = static_cast<float>(std::atan2(right.y, right.x)) * kRadToDeg;
     }
     return fpv::Vec3f{pitch_deg, roll_deg, yaw_deg};
 }

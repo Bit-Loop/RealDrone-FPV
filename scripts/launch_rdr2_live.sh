@@ -58,8 +58,8 @@ echo "[RealDrone-FPV] Dual-CCD topology: CCD0(RDR2/Proton)=[$CCD0_CPUS] | CCD1(D
 echo "[RealDrone-FPV] Proton (unsandboxed, no bwrap): $PROTON_DIR ($(cat "$PROTON_DIR/version" 2>/dev/null || echo unknown))"
 echo "[RealDrone-FPV] Zero-copy SHM: $SHM_POSIX <-> $SHM_WINE"
 echo "[RealDrone-FPV] Controls: F7=Launch FPV | F8=Analog/HDZero/Clean | F9=Rewind | R=Respawn | F=Recall"
-echo "[RealDrone-FPV] Gamepad (Mode 2): L-Stick=Thr/Yaw | R-Stick=Pitch/Roll | A/Start=Arm | Y/LB=Angle | B=Rewind | X=Respawn"
-echo "[RealDrone-FPV] Keyboard fallback: W/S=Thr | A/D=Yaw | Arrows=Pitch/Roll | Space=Arm | Tab=Angle"
+echo "[RealDrone-FPV] Gamepad (Mode 2): L-Stick=Thr/Yaw | R-Stick=Pitch/Roll | A/Start=Arm | Y/LB=LEVEL/ACRO/3D | B=Rewind | X=Respawn"
+echo "[RealDrone-FPV] Keyboard fallback: W/S=Thr | A/D=Yaw | Arrows=Pitch/Roll | Space=Arm | Tab=LEVEL/ACRO/3D"
 
 DAEMON_PID=""
 cleanup() {

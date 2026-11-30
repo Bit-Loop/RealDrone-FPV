@@ -21,12 +21,30 @@ enum class GamepadThrottleMode : uint8_t {
     LinearFull  = 1  // Direct linear mapping: full-down = 0%, center = 50%, full-up = 100%
 };
 
+enum class GamepadFlightMode : uint8_t {
+    Level  = 0, // Betaflight ANGLE self-leveling mode (AUX2)
+    Acro   = 1, // Full rate freestyle ACRO mode
+    Mode3D = 2  // True bidirectional 3D thrust (AUX3: center=0%, up=+thrust, down=-inverted thrust)
+};
+
+inline const char* GamepadFlightModeName(GamepadFlightMode m) noexcept {
+    switch (m) {
+        case GamepadFlightMode::Level:  return "LEVEL";
+        case GamepadFlightMode::Acro:   return "ACRO";
+        case GamepadFlightMode::Mode3D: return "3D";
+        default:                        return "ACRO";
+    }
+}
+
 struct GamepadPilotActions {
-    bool rewind_held      = false; // B / Circle held
-    bool rewind_edge_down = false;
-    bool rewind_edge_up   = false;
-    bool respawn_pressed  = false; // X / Square rising edge
-    bool overlay_pressed  = false; // RB / R1 rising edge
+    bool              rewind_held      = false; // B / Circle held
+    bool              rewind_edge_down = false;
+    bool              rewind_edge_up   = false;
+    bool              respawn_pressed  = false; // X / Square rising edge
+    bool              overlay_pressed  = false; // RB / R1 rising edge
+    bool              arm_toggled      = false; // A / Start rising edge
+    bool              mode_changed     = false; // Y / LB rising edge
+    GamepadFlightMode active_mode      = GamepadFlightMode::Level;
 };
 
 struct GamepadConfig {
@@ -35,7 +53,10 @@ struct GamepadConfig {
     float               stick_deadband  = 0.06f;  // 6% center deadband for spring-centered sticks
     float               stick_expo      = 0.28f;  // Smooth cubic FPV stick expo
     bool                start_armed     = true;   // Ready to fly once F7 launches drone
-    bool                start_angle     = false;  // Default ACRO; Y / LB toggles ANGLE self-level
+    GamepadFlightMode   start_mode      = GamepadFlightMode::Level; // Y / LB cycles LEVEL -> ACRO -> 3D
+    bool                invert_roll     = false;
+    bool                invert_pitch    = false;
+    bool                invert_yaw      = false;
 };
 
 // Rejects mice, keyboards, trackpads, and IMU/motion subdevices masquerading as /dev/input/js*.
@@ -77,9 +98,11 @@ public:
     const std::string& DeviceName() const noexcept { return device_name_; }
     const std::string& DevicePath() const noexcept { return device_path_; }
     bool               IsArmed() const noexcept { return armed_; }
-    bool               IsAngleMode() const noexcept { return angle_mode_; }
+    GamepadFlightMode  FlightMode() const noexcept { return flight_mode_; }
+    bool               IsAngleMode() const noexcept { return flight_mode_ == GamepadFlightMode::Level; }
+    bool               Is3DMode() const noexcept { return flight_mode_ == GamepadFlightMode::Mode3D; }
     void               SetArmed(bool armed) noexcept { armed_ = armed; }
-    void               SetAngleMode(bool angle) noexcept { angle_mode_ = angle; }
+    void               SetFlightMode(GamepadFlightMode mode) noexcept { flight_mode_ = mode; }
 
 private:
     void ResolveAxisAndButtonMaps();
@@ -112,14 +135,14 @@ private:
     bool  raw_buttons_[64]{};
 
     // Mapped AETR normalized [-1..+1]
-    float aetr_[4]{0.0f, 0.0f, -0.24f, 0.0f};
-    bool  armed_           = true;
-    bool  angle_mode_      = false;
-    bool  rewind_held_     = false;
-    bool  prev_arm_btn_    = false;
-    bool  prev_angle_btn_  = false;
-    bool  prev_respawn_btn_ = false;
-    bool  prev_rb_btn_     = false;
+    float             aetr_[4]{0.0f, 0.0f, -0.24f, 0.0f};
+    bool              armed_            = true;
+    GamepadFlightMode flight_mode_      = GamepadFlightMode::Level;
+    bool              rewind_held_      = false;
+    bool              prev_arm_btn_     = false;
+    bool              prev_mode_btn_    = false;
+    bool              prev_respawn_btn_ = false;
+    bool              prev_rb_btn_      = false;
 };
 
 } // namespace fpv::hil

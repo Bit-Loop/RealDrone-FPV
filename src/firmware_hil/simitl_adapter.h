@@ -43,6 +43,7 @@ struct SimitlAdapterStats {
     bool     failsafe_active        = false;
     bool     turtle_mode_active     = false;
     bool     angle_mode_active      = false;
+    bool     mode_3d_active         = false;
     FpvImuModel imu_model           = FPV_IMU_ICM42688P_8KHZ;
 
     uint64_t total_clock_us         = 0;
@@ -142,8 +143,10 @@ private:
     float    vbat_ocv_v_ = 23.4f;
     float    ibat_a_     = 0.0f;
 
-    float    rc_target_norm_[4]{}; // Roll, Pitch, Throttle(0..1), Yaw
+    float    rc_target_norm_[4]{}; // Roll, Pitch, Throttle(0..1 or -1..+1 in 3D), Yaw
+    float    rc_target_3d_thr_ = 0.0f;
     Pt3Stage rc_pt3_[4]{};
+    Pt3Stage rc_pt3_3d_thr_{};
     float    prev_setpoint_[3]{};
     float    pid_i_[3]{};
     float    prev_gyro_d_[3]{};

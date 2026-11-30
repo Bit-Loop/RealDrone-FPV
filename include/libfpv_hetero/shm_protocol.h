@@ -145,8 +145,9 @@ struct alignas(64) ShmRenderSnapshotRing {
 // 3. Host -> Daemon World/Environment/Wind State (Latest-Snapshot Ring)
 // =============================================================================
 inline constexpr uint32_t kPilotBtnArmed     = 1u << 0; // Pilot arm request (AUX1)
-inline constexpr uint32_t kPilotBtnAngleMode = 1u << 1; // Self-leveling ANGLE mode (AUX2)
+inline constexpr uint32_t kPilotBtnAngleMode = 1u << 1; // Self-leveling LEVEL/ANGLE mode (AUX2)
 inline constexpr uint32_t kPilotBtnTurtle    = 1u << 2; // Crash-flip / Turtle mode (AUX4)
+inline constexpr uint32_t kPilotBtn3DMode    = 1u << 3; // Bidirectional 3D inverted thrust mode (AUX3)
 
 struct alignas(64) ShmHostEnvInput {
     uint64_t seq;
