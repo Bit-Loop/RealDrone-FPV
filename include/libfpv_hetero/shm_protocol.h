@@ -128,12 +128,15 @@ static_assert(std::is_trivially_copyable_v<ShmHostRenderSnapshot> &&
               std::is_standard_layout_v<ShmHostRenderSnapshot>);
 
 struct alignas(64) ShmRenderSlot {
+    uint64_t                          slot_tag; // Prevents offset-0 atomic/struct aliasing on GCC 16
     alignas(64) std::atomic<uint64_t> seq_begin;
     ShmHostRenderSnapshot             payload;
     alignas(64) std::atomic<uint64_t> seq_end;
 };
 
 struct alignas(64) ShmRenderSnapshotRing {
+    uint32_t                          capacity;
+    uint32_t                          reserved;
     alignas(64) std::atomic<uint64_t> write_seq;
     ShmRenderSlot                     slots[kSnapshotRingSlots];
 };
@@ -165,12 +168,15 @@ static_assert(std::is_trivially_copyable_v<ShmHostEnvInput> &&
               std::is_standard_layout_v<ShmHostEnvInput>);
 
 struct alignas(64) ShmEnvSlot {
+    uint64_t                          slot_tag;
     alignas(64) std::atomic<uint64_t> seq_begin;
     ShmHostEnvInput                   payload;
     alignas(64) std::atomic<uint64_t> seq_end;
 };
 
 struct alignas(64) ShmHostEnvRing {
+    uint32_t                          capacity;
+    uint32_t                          reserved;
     alignas(64) std::atomic<uint64_t> write_seq;
     ShmEnvSlot                        slots[kSnapshotRingSlots];
 };
@@ -208,6 +214,8 @@ static_assert(std::is_trivially_copyable_v<ShmCommandEvent> &&
               std::is_standard_layout_v<ShmCommandEvent>);
 
 struct alignas(64) ShmCommandRing {
+    uint32_t                          capacity;
+    uint32_t                          reserved;
     alignas(64) std::atomic<uint64_t> write_idx; // Producer: Host CCD0
     alignas(64) std::atomic<uint64_t> read_idx;  // Consumer: Daemon CCD1
     alignas(64) std::atomic<uint64_t> dropped;
@@ -256,6 +264,8 @@ static_assert(std::is_trivially_copyable_v<ShmCollisionChunkMsg> &&
               std::is_standard_layout_v<ShmCollisionChunkMsg>);
 
 struct alignas(64) ShmCollisionChunkRing {
+    uint32_t                          capacity;
+    uint32_t                          reserved;
     alignas(64) std::atomic<uint64_t> write_idx; // Producer: Host CCD0 extractor
     alignas(64) std::atomic<uint64_t> read_idx;  // Consumer: Daemon CCD1 Cores 11-13
     alignas(64) std::atomic<uint64_t> dropped;
@@ -266,6 +276,8 @@ struct alignas(64) ShmCollisionChunkRing {
 // 6. Daemon -> Host 48 kHz Stereo Farassat 1A Audio SPSC Ring
 // =============================================================================
 struct alignas(64) ShmAudioRing {
+    uint32_t                          capacity_frames;
+    uint32_t                          sample_rate_hz;
     alignas(64) std::atomic<uint64_t> write_frame;    // Producer: Daemon CCD1 Core 14
     alignas(64) std::atomic<uint64_t> read_frame;     // Consumer: Host CCD0 audio drain
     alignas(64) std::atomic<uint64_t> overrun_frames;
@@ -321,7 +333,14 @@ inline void ShmInitializeRegion(ShmSharedRegion& shm, uint32_t daemon_pid) noexc
     new (&shm.audio_ring.read_frame) std::atomic<uint64_t>(0ULL);
     new (&shm.audio_ring.overrun_frames) std::atomic<uint64_t>(0ULL);
 
-    shm.header.magic            = kShmMagic;
+    shm.render_ring.capacity       = kSnapshotRingSlots;
+    shm.env_ring.capacity          = kSnapshotRingSlots;
+    shm.cmd_ring.capacity          = kCommandRingCapacity;
+    shm.collision_ring.capacity    = kCollisionRingSlots;
+    shm.audio_ring.capacity_frames = kShmAudioFrames;
+    shm.audio_ring.sample_rate_hz  = kAudioSampleRateHz;
+
+    shm.header.magic               = kShmMagic;
     shm.header.version          = kShmProtocolVersion;
     shm.header.total_size_bytes = static_cast<uint32_t>(sizeof(ShmSharedRegion));
     shm.header.daemon_pid       = daemon_pid;
