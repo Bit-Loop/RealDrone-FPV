@@ -18,10 +18,12 @@ constexpr float kInvTwoPi = 0.15915494309189533577f;
 constexpr float kDegToRad = 0.01745329251994329577f;
 
 inline float Clampf(float v, float lo, float hi) noexcept {
+    if (!std::isfinite(v)) return lo;
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
 inline float WrapPiScalar(float a) noexcept {
+    if (!std::isfinite(a)) return 0.0f;
     return a - kTwoPi * std::nearbyintf(a * kInvTwoPi);
 }
 
@@ -112,7 +114,8 @@ void EvalAirfoilPolar360_Scalar(
     float& out_CD,
     float& out_CM) noexcept
 {
-    const float a     = WrapPiScalar(alpha_rad - p.alpha0_rad);
+    const float alpha_safe = (std::isfinite(alpha_rad) && std::fabs(alpha_rad) < 1e6f) ? alpha_rad : 0.0f;
+    const float a     = WrapPiScalar(alpha_safe - p.alpha0_rad);
     const float abs_a = std::fabs(a);
 
     const float tilde_a = std::min(abs_a, kPi - abs_a);
@@ -328,7 +331,11 @@ void EvalAirfoilPolar360_AVX2(
     const __m256 two_pi   = _mm256_set1_ps(kTwoPi);
     const __m256 one      = _mm256_set1_ps(1.0f);
 
-    __m256 a = _mm256_sub_ps(alpha_rad, _mm256_set1_ps(p.alpha0_rad));
+    // Sanitize NaN/Inf alpha_rad -> 0.0f before range reduction
+    const __m256 a_finite = _mm256_cmp_ps(_mm256_and_ps(alpha_rad, abs_mask), _mm256_set1_ps(1e6f), _CMP_LT_OQ);
+    const __m256 alpha_safe = _mm256_and_ps(alpha_rad, a_finite);
+
+    __m256 a = _mm256_sub_ps(alpha_safe, _mm256_set1_ps(p.alpha0_rad));
     a = _mm256_fnmadd_ps(
         _mm256_round_ps(_mm256_mul_ps(a, _mm256_set1_ps(kInvTwoPi)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
         two_pi, a);
@@ -554,7 +561,12 @@ void EvalAirfoilPolar360_AVX512(
     const __m512  two_pi   = _mm512_set1_ps(kTwoPi);
     const __m512  one      = _mm512_set1_ps(1.0f);
 
-    __m512 a = _mm512_sub_ps(alpha_rad, _mm512_set1_ps(p.alpha0_rad));
+    // Sanitize NaN/Inf alpha_rad -> 0.0f before range reduction
+    const __m512 abs_in = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(alpha_rad), abs_mask));
+    const __mmask16 a_finite = _mm512_cmp_ps_mask(abs_in, _mm512_set1_ps(1e6f), _CMP_LT_OQ);
+    const __m512 alpha_safe  = _mm512_maskz_mov_ps(a_finite, alpha_rad);
+
+    __m512 a = _mm512_sub_ps(alpha_safe, _mm512_set1_ps(p.alpha0_rad));
     a = _mm512_fnmadd_ps(
         _mm512_roundscale_ps(_mm512_mul_ps(a, _mm512_set1_ps(kInvTwoPi)), _MM_FROUND_TO_NEAREST_INT),
         two_pi, a);

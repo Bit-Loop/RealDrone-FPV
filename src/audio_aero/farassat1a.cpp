@@ -385,8 +385,21 @@ void StepFarassat1A_64kHz(
     const fpv::Vec3f omega_b = fpv::ToVec3f(state.omega_body_rad_s);
 
     const double tau_s = synth.source_time_s;
-    const bool first_tick = !synth.initialized;
+    // Detect first tick or sudden respawn/F9-rewind teleport (>0.5m jump in 15.625 us) to prevent dF/dt clicks
+    const bool teleported = synth.initialized &&
+                            ((state.pos_world_m - synth.prev_drone_pos_m).lengthSq() > 0.25);
+    const bool reset_hist = !synth.initialized || teleported;
+    synth.prev_drone_pos_m = state.pos_world_m;
     float peak_pa = 0.0f;
+
+    // 1-pole blade-local load smoother (tau = 125 us = 1 IMU frame) removes 8 kHz burst step clicks
+    // on Core 14 without attenuating rotational blade-pass harmonics or Doppler shift.
+    constexpr float kLoadSmoothAlpha = kDt64kF / (1.25e-4f + kDt64kF);
+    constexpr float kInvTwoSigmaArm2 = 1.0f / (2.0f * 0.22f * 0.22f);
+
+    auto wrap_pi = [](float a) noexcept -> float {
+        return a - fpv::kTwoPiF * std::nearbyintf(a * (1.0f / fpv::kTwoPiF));
+    };
 
     BladeDipoleSoA16 dip{};
     alignas(64) float w_pa[16];
@@ -396,10 +409,12 @@ void StepFarassat1A_64kHz(
         const auto& R_soa  = rotors[m];
         const int   nb     = std::clamp(R_soa.num_blades, 1, fpv::kMaxBladesPerRotor);
         const float s_dir  = (state.rotors.spin_dir[m] >= 0) ? 1.0f : -1.0f;
-        const float om_sgn = state.rotors.omega_rad_s[m];
+        const float om_sgn = std::isfinite(state.rotors.omega_rad_s[m]) ? state.rotors.omega_rad_s[m] : 0.0f;
         const float om_mag = om_sgn * s_dir;
-        const float psi0   = state.rotors.azimuth_rad[m];
+        const float psi0   = std::isfinite(state.rotors.azimuth_rad[m]) ? state.rotors.azimuth_rad[m] : 0.0f;
         const fpv::Vec3f arm_b = preset.motor_pos_body_m[m];
+        const bool has_arm = (arm_b.x * arm_b.x + arm_b.y * arm_b.y) > 1e-6f;
+        const float psi_arm = has_arm ? std::atan2(-arm_b.y, -arm_b.x) : 0.0f;
 
         float arm_wx, arm_wy, arm_wz;
         rot_b2w(arm_b.x, arm_b.y, arm_b.z, arm_wx, arm_wy, arm_wz);
@@ -411,6 +426,10 @@ void StepFarassat1A_64kHz(
         rot_b2w(om_x_arm.x, om_x_arm.y, om_x_arm.z, vh_wx, vh_wy, vh_wz);
         const fpv::Vec3f hub_vel_w{vel_w.x + vh_wx, vel_w.y + vh_wy, vel_w.z + vh_wz};
 
+        float rotor_thrust_sum = 0.0f;
+        float dl_dt_abs_sum    = 0.0f;
+        int   intact_total     = 0;
+
         // 1. Compact 16-station Farassat 1A blade loading dipoles across all blades
         const float dpsi = fpv::kTwoPiF / static_cast<float>(nb);
         for (int b = 0; b < nb; ++b) {
@@ -420,6 +439,13 @@ void StepFarassat1A_64kHz(
             const float sp    = std::sin(psi_b);
             const float cb    = std::cos(R_soa.beta[b]);
             const float sb    = std::sin(R_soa.beta[b]);
+
+            // Physical blade-arm potential-field blockage pulse once per rev over carbon motor arm
+            float arm_pulse = 1.0f;
+            if (has_arm) {
+                const float d_arm = wrap_pi(psi_b - psi_arm);
+                arm_pulse = 1.0f + 0.14f * std::exp(-d_arm * d_arm * kInvTwoSigmaArm2);
+            }
 
             // Blade radial unit vector (tilted by flap angle beta) and leading-edge advancing vector in body frame
             const float er_bx = cp * cb;
@@ -466,9 +492,27 @@ void StepFarassat1A_64kHz(
 
                 // Force exerted BY blade ON fluid in body frame = -(force on blade):
                 // Force on blade = dT * e_z_flap - dFt * e_adv => Force on fluid = -dT * e_z_flap + dFt * e_adv
-                const float intact_f = (((mask >> i) & 1u) != 0u) ? 1.0f : 0.0f;
-                const float dT_i     = intact_f * R_soa.dT_station[b][i];
-                const float dFt_i    = intact_f * R_soa.dFt_station[b][i];
+                const bool  is_intact = (((mask >> i) & 1u) != 0u);
+                const float intact_f  = is_intact ? 1.0f : 0.0f;
+                const float dT_raw    = (is_intact && std::isfinite(R_soa.dT_station[b][i])) ? R_soa.dT_station[b][i] : 0.0f;
+                const float dFt_raw   = (is_intact && std::isfinite(R_soa.dFt_station[b][i])) ? R_soa.dFt_station[b][i] : 0.0f;
+                if (reset_hist) {
+                    h.smooth_dT[i]  = dT_raw;
+                    h.smooth_dFt[i] = dFt_raw;
+                } else {
+                    h.smooth_dT[i]  += kLoadSmoothAlpha * (dT_raw - h.smooth_dT[i]);
+                    h.smooth_dFt[i] += kLoadSmoothAlpha * (dFt_raw - h.smooth_dFt[i]);
+                }
+
+                const float dT_i  = intact_f * h.smooth_dT[i] * arm_pulse;
+                const float dFt_i = intact_f * h.smooth_dFt[i];
+
+                if (is_intact) {
+                    rotor_thrust_sum += h.smooth_dT[i];
+                    const float dldt = std::isfinite(R_soa.dL_dt[b][i]) ? std::fabs(R_soa.dL_dt[b][i]) : 0.0f;
+                    dl_dt_abs_sum    += dldt;
+                    ++intact_total;
+                }
 
                 const float Fb_x = -dT_i * ez_bx + dFt_i * ea_bx;
                 const float Fb_y = -dT_i * ez_by + dFt_i * ea_by;
@@ -484,16 +528,16 @@ void StepFarassat1A_64kHz(
                 dip.My[i] = My;
                 dip.Mz[i] = Mz;
 
-                if (first_tick) {
+                if (reset_hist) {
                     dip.dFx[i] = dip.dFy[i] = dip.dFz[i] = 0.0f;
                     dip.dMx[i] = dip.dMy[i] = dip.dMz[i] = 0.0f;
                 } else {
-                    dip.dFx[i] = (Fx - h.prev_Fx[i]) * kInvDt64kF;
-                    dip.dFy[i] = (Fy - h.prev_Fy[i]) * kInvDt64kF;
-                    dip.dFz[i] = (Fz - h.prev_Fz[i]) * kInvDt64kF;
-                    dip.dMx[i] = (Mx - h.prev_Mx[i]) * kInvDt64kF;
-                    dip.dMy[i] = (My - h.prev_My[i]) * kInvDt64kF;
-                    dip.dMz[i] = (Mz - h.prev_Mz[i]) * kInvDt64kF;
+                    dip.dFx[i] = std::clamp((Fx - h.prev_Fx[i]) * kInvDt64kF, -25000.0f, 25000.0f);
+                    dip.dFy[i] = std::clamp((Fy - h.prev_Fy[i]) * kInvDt64kF, -25000.0f, 25000.0f);
+                    dip.dFz[i] = std::clamp((Fz - h.prev_Fz[i]) * kInvDt64kF, -25000.0f, 25000.0f);
+                    dip.dMx[i] = std::clamp((Mx - h.prev_Mx[i]) * kInvDt64kF, -2000.0f, 2000.0f);
+                    dip.dMy[i] = std::clamp((My - h.prev_My[i]) * kInvDt64kF, -2000.0f, 2000.0f);
+                    dip.dMz[i] = std::clamp((Mz - h.prev_Mz[i]) * kInvDt64kF, -2000.0f, 2000.0f);
                 }
 
                 h.prev_Fx[i] = Fx; h.prev_Fy[i] = Fy; h.prev_Fz[i] = Fz;
@@ -503,7 +547,7 @@ void StepFarassat1A_64kHz(
                 dip.FdotM[i] = Fx * Mx + Fy * My + Fz * Mz;
             }
 
-            if (first_tick || mask == 0u || synth.cfg.loading_noise_gain <= 0.0f) {
+            if (reset_hist || mask == 0u || synth.cfg.loading_noise_gain <= 0.0f) {
                 continue;
             }
 
@@ -546,40 +590,86 @@ void StepFarassat1A_64kHz(
             }
         }
 
+        const float v_tip = std::fabs(om_mag) * R_soa.R;
+        const float m_tip = v_tip * inv_c0;
+        const float bp    = static_cast<float>(nb) * psi0;
+        float hub_extra_pa_m = 0.0f;
+
+        // 1b. In-Plane Farassat 1A Thickness/BPF Harmonics + Propwash AoA-Spike "Bark"
+        //     (Onboard FPV mic sits near the rotor plane where pure axial dipoles have a directivity null)
+        if (!reset_hist && synth.cfg.loading_noise_gain > 0.0f) {
+            const float t_abs = std::fabs(rotor_thrust_sum);
+            if (t_abs > 1e-4f && m_tip > 1e-3f) {
+                // Zero-DC odd-symmetric BPF harmonic series (1x, 2x, 3x Nb*Omega)
+                const float tonal_wave = 0.64f * std::sin(bp)
+                                       + 0.26f * std::sin(2.0f * bp)
+                                       + 0.10f * std::sin(3.0f * bp);
+                // Smooth realistic acoustic dynamic range across hover -> full punchout (~12-14 dB)
+                const float tonal_amp  = synth.cfg.loading_noise_gain
+                                       * 0.14f * std::sqrt(t_abs) * std::pow(m_tip / 0.20f, 0.85f);
+                hub_extra_pa_m += tonal_amp * tonal_wave;
+            }
+
+            // Propwash / BVI AoA-spike "bark" driven by VRS intensity & unsteady blade |dL/dt|
+            const float mean_dl_dt = (intact_total > 0) ? (dl_dt_abs_sum / static_cast<float>(intact_total)) : 0.0f;
+            const float vrs_i      = std::isfinite(R_soa.vrs_intensity) ? std::clamp(R_soa.vrs_intensity, 0.0f, 1.0f) : 0.0f;
+            const float bark_drv   = std::clamp(0.90f * vrs_i + std::max(0.0f, (mean_dl_dt - 18.0f) / 160.0f), 0.0f, 1.5f);
+            const float bark_tgt   = bark_drv * std::clamp(m_tip / 0.16f, 0.0f, 1.8f);
+            constexpr float kBarkAtt = kDt64kF / (0.003f + kDt64kF);
+            constexpr float kBarkRel = kDt64kF / (0.025f + kDt64kF);
+            const float bark_alpha   = (bark_tgt > synth.bark_env[m]) ? kBarkAtt : kBarkRel;
+            synth.bark_env[m]       += bark_alpha * (bark_tgt - synth.bark_env[m]);
+
+            if (synth.bark_env[m] > 1e-4f) {
+                const float wn = NextWhiteNoise(synth.rng_state);
+                // 2-pole LP (~2.2 kHz) + 1-pole HP (~550 Hz) propwash rasp band
+                constexpr float kBarkLp = 0.20f;
+                constexpr float kBarkHp = 0.052f;
+                synth.bark_lp1[m] += kBarkLp * (wn - synth.bark_lp1[m]);
+                synth.bark_lp2[m] += kBarkLp * (synth.bark_lp1[m] - synth.bark_lp2[m]);
+                synth.bark_hp[m]  += kBarkHp * (synth.bark_lp2[m] - synth.bark_hp[m]);
+                const float bark_band = synth.bark_lp2[m] - synth.bark_hp[m];
+                const float bark_mod  = 1.0f + 0.65f * std::sin(bp);
+                const float bark_amp  = synth.cfg.loading_noise_gain * 0.72f * synth.bark_env[m]
+                                      * std::sqrt(std::max(t_abs, 0.05f)) * bark_mod;
+                hub_extra_pa_m       += bark_amp * bark_band;
+            }
+        }
+
         // 2. ESC Stator Commutation Whine (fundamental + 2nd + 3rd electrical harmonics)
         const double pole_pairs = static_cast<double>(std::max(1u, preset.motor_pole_pairs));
         synth.esc_elec_phase[m] = std::fmod(synth.esc_elec_phase[m] + pole_pairs * std::fabs(om_mag) * kDt64kD, fpv::kTwoPi);
-        float hub_extra_pa_m = 0.0f;
 
-        if (!first_tick && synth.cfg.esc_whine_gain > 0.0f) {
-            const float i_abs  = std::fabs(state.rotors.motor_current_a[m]);
-            const float u_abs  = std::fabs(state.rotors.throttle_cmd[m]);
-            const float rpm_f  = std::clamp(std::fabs(om_mag) / 1500.0f, 0.0f, 2.5f);
+        if (!reset_hist && synth.cfg.esc_whine_gain > 0.0f) {
+            const float i_abs  = std::isfinite(state.rotors.motor_current_a[m]) ? std::fabs(state.rotors.motor_current_a[m]) : 0.0f;
+            const float u_abs  = std::isfinite(state.rotors.throttle_cmd[m]) ? std::fabs(state.rotors.throttle_cmd[m]) : 0.0f;
+            const float rpm_f  = std::clamp(std::fabs(om_mag) / 1200.0f, 0.0f, 2.5f);
             const float ph     = static_cast<float>(synth.esc_elec_phase[m]);
             const float tone   = 0.65f * std::sin(ph) + 0.25f * std::sin(2.0f * ph) + 0.10f * std::sin(3.0f * ph);
-            const float env    = synth.cfg.esc_whine_gain * (0.04f + 0.012f * i_abs) * (0.25f + 0.75f * u_abs) * rpm_f;
+            const float env    = synth.cfg.esc_whine_gain * (0.42f + 0.075f * std::sqrt(i_abs * 4.0f + 0.1f))
+                               * (0.35f + 0.65f * u_abs) * std::sqrt(rpm_f);
             hub_extra_pa_m    += env * tone;
         }
 
-        // 3. Broadband Trailing-Edge Self-Noise (Brooks-Pope-Marcolini tip-speed scaling)
-        if (!first_tick && synth.cfg.broadband_te_gain > 0.0f) {
-            const float v_tip = std::fabs(om_mag) * R_soa.R;
+        // 3. Broadband Trailing-Edge Air Rush (2-pole LP + 1-pole HP smooth aerodynamic whoosh)
+        if (!reset_hist && synth.cfg.broadband_te_gain > 0.0f) {
             const float white = NextWhiteNoise(synth.rng_state);
-            // Speed-dependent bandpass shaping (~1.2 kHz to ~6 kHz)
-            const float fc_lp = std::clamp(2200.0f + 22.0f * v_tip, 1800.0f, 9000.0f);
-            const float a_lp  = std::clamp(fpv::kTwoPiF * fc_lp * kDt64kF, 0.05f, 0.85f);
-            const float a_hp  = 0.04f; // ~400 Hz high-pass
-            synth.bb_lp_state[m] += a_lp * (white - synth.bb_lp_state[m]);
-            synth.bb_hp_state[m] += a_hp * (synth.bb_lp_state[m] - synth.bb_hp_state[m]);
-            const float shaped    = synth.bb_lp_state[m] - synth.bb_hp_state[m];
+            const float fc_lp = std::clamp(1600.0f + 16.0f * v_tip, 1400.0f, 4800.0f);
+            const float a_lp  = std::clamp(fpv::kTwoPiF * fc_lp * kDt64kF, 0.04f, 0.45f);
+            const float a_hp  = 0.040f; // ~400 Hz high-pass
+            synth.bb_lp_state[m]  += a_lp * (white - synth.bb_lp_state[m]);
+            synth.bb_lp2_state[m] += a_lp * (synth.bb_lp_state[m] - synth.bb_lp2_state[m]);
+            synth.bb_hp_state[m]  += a_hp * (synth.bb_lp2_state[m] - synth.bb_hp_state[m]);
+            const float shaped     = synth.bb_lp2_state[m] - synth.bb_hp_state[m];
 
-            const float swish     = 1.0f + 0.35f * std::cos(static_cast<float>(nb) * psi0);
-            const float speed_fac = std::pow(v_tip / 90.0f, 2.5f);
-            const float bb_amp    = synth.cfg.broadband_te_gain * 0.45f * speed_fac * swish * (R_soa.R / 0.06477f);
+            const float swish     = 1.0f + 0.35f * std::cos(bp);
+            const float speed_fac = std::pow(v_tip / 85.0f, 1.55f);
+            const float bb_amp    = synth.cfg.broadband_te_gain * 1.45f * speed_fac * swish * (R_soa.R / 0.06477f);
             hub_extra_pa_m       += bb_amp * shaped;
         }
 
-        if (!first_tick && std::fabs(hub_extra_pa_m) > 1e-7f) {
+        if (!reset_hist && std::fabs(hub_extra_pa_m) > 1e-7f) {
+            peak_pa = std::max(peak_pa, std::fabs(hub_extra_pa_m) / std::max(r_min, 0.25f));
             SplatMonopolePoint(synth.ring_L, hub_pos_w, hub_vel_w, ear_L, hub_extra_pa_m,
                                tau_s, inv_c0, r_min, synth.read_cursor_48k,
                                synth.total_splats_accepted, synth.total_splats_dropped);
@@ -655,6 +745,16 @@ std::size_t FarassatReadStereo48kHz(
         if (synth.cfg.enable_soft_limiter) {
             sL = std::tanh(sL);
             sR = std::tanh(sR);
+            if (synth.cfg.enable_dc_blocker) {
+                const float pyL = sL - synth.post_dc_x_L + kDcR * synth.post_dc_y_L;
+                const float pyR = sR - synth.post_dc_x_R + kDcR * synth.post_dc_y_R;
+                synth.post_dc_x_L = sL;
+                synth.post_dc_y_L = pyL;
+                synth.post_dc_x_R = sR;
+                synth.post_dc_y_R = pyR;
+                sL = std::clamp(pyL, -1.0f, 1.0f);
+                sR = std::clamp(pyR, -1.0f, 1.0f);
+            }
         }
 
         out_interleaved_lr[2u * k]      = sL;

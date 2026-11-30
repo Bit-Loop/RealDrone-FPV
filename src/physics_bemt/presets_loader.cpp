@@ -73,9 +73,17 @@ bool LoadNamedPreset(std::string_view name, fpv::SimPresetParams& out_preset) no
         std::memset(out_preset.name, 0, sizeof(out_preset.name));
         std::memcpy(out_preset.name, "75mm_Whoop_1S_BT20", 19);
         out_preset.mass_kg             = 0.0365f;
+        out_preset.inertia_diag_kgm2   = {2.4e-5f, 2.5e-5f, 4.2e-5f};
+        const float arm75              = 0.0265f; // 75 mm diagonal wheelbase (53 mm spacing > 46 mm duct OD)
+        out_preset.motor_pos_body_m[0] = {-arm75, -arm75, 0.006f};
+        out_preset.motor_pos_body_m[1] = {+arm75, -arm75, 0.006f};
+        out_preset.motor_pos_body_m[2] = {-arm75, +arm75, 0.006f};
+        out_preset.motor_pos_body_m[3] = {+arm75, +arm75, 0.006f};
         out_preset.rotor_radius_m      = 0.0200f; // 40mm diameter
         out_preset.hub_radius_m        = 0.15f * out_preset.rotor_radius_m;
+        out_preset.hinge_offset_m      = 0.0032f;
         out_preset.mean_chord_m        = 0.00625f;
+        out_preset.blade_mass_kg       = 0.00016f;
         out_preset.duct_outer_radius_m = 0.0230f;
         out_preset.duct_height_m       = 0.0135f;
         out_preset.duct_tip_gap_m      = 0.0008f;

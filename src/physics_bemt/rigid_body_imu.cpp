@@ -337,6 +337,8 @@ void InitQuadPhysicsEngine(
 
     for (int m = 0; m < fpv::kMaxMotors; ++m) {
         InitBladeSpanFromPreset(eng.rotors[m], preset);
+        // Distinct per-rotor VRS vortex-shedding phase seed -> authentic differential Split-S propwash wobble
+        eng.rotors[m].vrs_phase = 1.618034f * static_cast<float>(m);
     }
 
     InitPowertrainState(eng.powertrain, eng.battery, eng.motor_esc, preset.motor_spin_dir, initial_soc, 25.0);
@@ -475,7 +477,8 @@ fpv::AeroFeedbackPacket StepQuadSubstep64kHz(
 
         aero_torque_for_pt[m]  = static_cast<double>(r_out.torque_aero_nm);
         prop_inertia_for_pt[m] = static_cast<double>(eng.rotors[m].rotor_prop_inertia_kgm2);
-        throttle_d[m]          = static_cast<double>(throttle_cmd[m]);
+        const float cmd_m      = std::isfinite(throttle_cmd[m]) ? std::clamp(throttle_cmd[m], -1.0f, 1.0f) : 0.0f;
+        throttle_d[m]          = static_cast<double>(cmd_m);
         rotor_omega_signed[m]  = om_sgn;
         rotor_psi0[m]          = psi0;
         rotor_torque_f[m]      = r_out.torque_aero_nm;
@@ -569,16 +572,77 @@ fpv::AeroFeedbackPacket StepQuadSubstep64kHz(
 
     if (eng.enable_ground_plane && eng.state.pos_world_m.z < eng.ground_z_m) {
         eng.state.pos_world_m.z = eng.ground_z_m;
-        if (eng.state.vel_world_mps.z < 0.0) {
-            eng.state.vel_world_mps.z = 0.0;
+
+        // 1. Vertical impact restitution with anti-chatter settling deadzone (no bounce oscillation)
+        const double v_z_pre = eng.state.vel_world_mps.z;
+        double v_z_post = v_z_pre;
+        if (v_z_pre < -0.35) {
+            constexpr double kSkidRestitution = 0.16; // Realistic TPU/carbon/battery-strap rebound
+            v_z_post = -kSkidRestitution * v_z_pre;
+        } else if (v_z_pre < 0.0) {
+            v_z_post = 0.0;
         }
-        // Physical ground contact skid & rotational friction so crashed frames settle cleanly
-        eng.state.vel_world_mps.x    *= 0.992;
-        eng.state.vel_world_mps.y    *= 0.992;
-        eng.state.omega_body_rad_s.x *= 0.992;
-        eng.state.omega_body_rad_s.y *= 0.992;
-        eng.state.omega_body_rad_s.z *= 0.992;
-        spec_force_body = eng.state.orientation.rotateInverse(fpv::Vec3d{0.0, 0.0, fpv::kGravityMps2});
+        eng.state.vel_world_mps.z = v_z_post;
+        const double dv_z = std::max(0.0, v_z_post - v_z_pre);
+
+        // 2. Normal support load & Coulomb horizontal skid friction (no ice skating, no Velcro glue)
+        const double mass     = std::max(static_cast<double>(eng.preset.mass_kg), 1e-4);
+        const double weight_n = mass * fpv::kGravityMps2;
+        const double n_static = std::max(0.0, weight_n - total_force_world.z);
+        const double j_normal = n_static * dt_d + mass * dv_z;
+        const double contact_weight = std::clamp(n_static / weight_n, 0.0, 1.5);
+
+        const double mu_k = (eng.preset.has_duct != 0u) ? 0.52 : 0.65;
+        const double v_xy = std::hypot(eng.state.vel_world_mps.x, eng.state.vel_world_mps.y);
+        fpv::Vec3d a_fric_world{0.0, 0.0, 0.0};
+        if (v_xy > 1e-6 && j_normal > 0.0) {
+            const double dv_fric = std::min(v_xy, mu_k * j_normal / mass);
+            const double scale   = 1.0 - dv_fric / v_xy;
+            const double a_mag   = dv_fric / dt_d;
+            a_fric_world.x = -(eng.state.vel_world_mps.x / v_xy) * a_mag;
+            a_fric_world.y = -(eng.state.vel_world_mps.y / v_xy) * a_mag;
+            eng.state.vel_world_mps.x *= scale;
+            eng.state.vel_world_mps.y *= scale;
+        }
+
+        // 3. Gentle resting skid/battery-strap uprighting torque & critically damped rotational friction
+        if (contact_weight > 0.01) {
+            // World +Z expressed in body frame: z_b x z_w_body = (-z_w_body.y, +z_w_body.x, 0)
+            const fpv::Vec3d z_w_body = eng.state.orientation.rotateInverse(fpv::Vec3d{0.0, 0.0, 1.0});
+            if (z_w_body.z > 0.35) {
+                // Upright resting on skids/battery strap: gently level onto support polygon
+                constexpr double kRightOmega = 14.0; // ~2.2 Hz natural frequency
+                const double k_right = kRightOmega * kRightOmega * contact_weight;
+                eng.state.omega_body_rad_s.x += dt_d * k_right * (-z_w_body.y);
+                eng.state.omega_body_rad_s.y += dt_d * k_right * (+z_w_body.x);
+            } else if (z_w_body.z < -0.35) {
+                // Crashed upside-down: settle flat onto top plate without self-flipping
+                constexpr double kInvOmega = 10.0;
+                const double k_inv = kInvOmega * kInvOmega * contact_weight;
+                eng.state.omega_body_rad_s.x += dt_d * k_inv * (+z_w_body.y);
+                eng.state.omega_body_rad_s.y += dt_d * k_inv * (-z_w_body.x);
+            }
+
+            // Slightly overdamped ground rotational friction (zeta ~ 1.05 -> smooth zero-wobble settle)
+            const double damp_xy = std::exp(-30.0 * contact_weight * dt_d);
+            const double damp_z  = std::exp(-20.0 * contact_weight * dt_d);
+            eng.state.omega_body_rad_s.x *= damp_xy;
+            eng.state.omega_body_rad_s.y *= damp_xy;
+            eng.state.omega_body_rad_s.z *= damp_z;
+        }
+        if (dv_z > 0.01) {
+            const double imp_damp = std::exp(-1.5 * dv_z);
+            eng.state.omega_body_rad_s *= imp_damp;
+        }
+
+        // 4. Physical IMU specific force (1g static support + bounded landing thump + skid braking)
+        const double a_imp_z = std::min(dv_z / dt_d, 15.0 * fpv::kGravityMps2);
+        const fpv::Vec3d a_total_world{
+            total_force_world.x / mass + a_fric_world.x,
+            total_force_world.y / mass + a_fric_world.y,
+            total_force_world.z / mass + n_static / mass + a_imp_z
+        };
+        spec_force_body = eng.state.orientation.rotateInverse(a_total_world);
     }
 
     // 5. Step 64 kHz virtual MEMS IMU (1P + NbP vibration -> silicone grommet H_mount -> 2nd-order AAF)
